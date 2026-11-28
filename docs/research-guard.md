@@ -12,6 +12,24 @@ no script of a studied repository) and it never prints the value of an environme
 | (b) | Does the environment handed to a research process carry credentials or ambient authority? | `ENV_CREDENTIAL`, `ENV_AMBIENT_AUTHORITY`, `ENV_SECRET_LIKE_NAME` |
 | (c) | Is anything configured that would start the SAIE bridge? | `SAIE_BRIDGE_CONFIGURED`, `SAIE_BRIDGE_INSTALLED`, `SAIE_BRIDGE_PORT_FILE` |
 | (d) | Is each clone inert? | `CLONE_HOOKS_ACTIVE`, `CLONE_HOOK_FILE`, `CLONE_PUSH_ENABLED`, `CLONE_SUBMODULE_INITIALIZED`, `CLONE_UNSAFE_CONFIG`, `CLONE_GIT_REDIRECT` |
+| scan | Was the whole tree looked at? | `SCAN_UNREADABLE` (fail); `SCAN_LINK_NOT_FOLLOWED` (warn) |
+
+## What it scans, and what it never reads
+
+- **The tree.** The scans of (a) and (d) walk `--external-root` at **any depth**, with no limit. A directory that cannot be
+  listed is `SCAN_UNREADABLE` (fail), and a directory link (a symbolic link; on Windows also a junction or mount point) is
+  **not followed** and is reported as `SCAN_LINK_NOT_FOLLOWED` (warn): the guard does not skip a place without saying so.
+  The first release stopped silently at four levels below the root, so a clone deeper than that passed unexamined. A clone
+  is not entered: git cannot track a nested `.git`, and a populated submodule is reported by (d).
+- **Git configuration.** Only each clone's own `.git/config` and `.gitmodules` are read. The global and system git
+  configuration (`~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, `/etc/gitconfig`) is **not read**, and neither are
+  environment variables that inject git configuration (`GIT_CONFIG_COUNT`, `GIT_CONFIG_GLOBAL`, ...; (b) reports only
+  `GIT_DIR`, `GIT_WORK_TREE` and `GIT_SSH_COMMAND`). A global `core.hooksPath` does not defeat (d), because the clone's own
+  value must be the null device and the local value takes precedence; a command-running key set **only** globally is not seen.
+- **Command-running keys.** `core.{fsmonitor,sshCommand,editor,pager,askpass,gitProxy}`, `credential.helper`,
+  `include.path`, `includeIf.*.path`, `filter.*.{clean,smudge,process}`, `diff.*.{textconv,command}`, `merge.*.driver` and
+  `remote.*.{uploadpack,receivepack,vcs}` (the last three run a command on fetch, push or through a remote helper). The
+  list is **not exhaustive**.
 
 Run it with the environment the research process will receive, because (b) inspects the environment of the process
 that runs the guard:

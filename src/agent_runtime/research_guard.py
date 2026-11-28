@@ -24,7 +24,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -59,6 +59,7 @@ _UNSAFE_SECTION_KEYS = {
     "filter": frozenset({"clean", "smudge", "process"}),
     "diff": frozenset({"textconv", "command"}),
     "merge": frozenset({"driver"}),
+    "remote": frozenset({"uploadpack", "receivepack", "vcs"}),  # run a command on fetch / push / through a helper
 }
 
 
@@ -147,10 +148,46 @@ def _classify(path: Path) -> _Artifact | None:
     return None
 
 
-def scan_instruction_artifacts(external_root: Path) -> list[_Artifact]:
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: symlink, junction or mount point on Windows
+
+
+def _is_link(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & _REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def _walk_tree(root: Path, problems: list[Finding]) -> Iterator[tuple[str, list[str], list[str], bool]]:
+    """``os.walk`` that never skips silently: a directory that cannot be listed, or a directory link that is not
+    followed, becomes a finding in ``problems``. Yields ``(dirpath, dirnames, filenames, has_git)``; the caller may
+    prune ``dirnames`` in place. ``.git`` itself is never entered."""
+    def unreadable(err: OSError) -> None:
+        problems.append(_finding("scan", FAIL, "SCAN_UNREADABLE", getattr(err, "filename", None) or root,
+                                 f"directory could not be listed ({type(err).__name__}): nothing below it was checked"))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
+        has_git = ".git" in dirnames or ".git" in filenames
+        kept = []
+        for d in sorted(dirnames):
+            if d == ".git":
+                continue
+            full = os.path.join(dirpath, d)
+            if _is_link(full):
+                problems.append(_finding("scan", WARN, "SCAN_LINK_NOT_FOLLOWED", full,
+                                         "directory link not followed: whatever it points to was not checked"))
+            else:
+                kept.append(d)
+        dirnames[:] = kept
+        yield dirpath, dirnames, filenames, has_git
+
+
+def scan_instruction_artifacts(external_root: Path, problems: list[Finding] | None = None) -> list[_Artifact]:
     found: list[_Artifact] = []
-    for dirpath, dirnames, filenames in os.walk(external_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+    sink = problems if problems is not None else []
+    for dirpath, _dirnames, filenames, _has_git in _walk_tree(Path(external_root), sink):
         for fn in sorted(filenames):
             art = _classify(Path(dirpath) / fn)
             if art:
@@ -241,8 +278,8 @@ def check_instruction_reach(external_root: Path, session_cwds: Iterable[Path], e
     external_root = external_root.resolve()
     cwds = [Path(c).resolve() for c in session_cwds]
     denied = set(denied_skills)
-    artifacts = scan_instruction_artifacts(external_root)
     findings: list[Finding] = []
+    artifacts = scan_instruction_artifacts(external_root, findings)
     for cwd in cwds:
         if _inside_clone(cwd, external_root):
             findings.append(_finding(
@@ -393,25 +430,22 @@ def _parse_git_config(text: str) -> list[tuple[str, str | None, str, str]]:
     return entries
 
 
-def find_clones(external_root: Path, max_depth: int = 4) -> list[Path]:
-    root = Path(external_root)
+def scan_clones(external_root: Path) -> tuple[list[Path], list[Finding]]:
+    """Every directory below ``external_root`` (at any depth) that holds a ``.git``, plus what could not be scanned.
+
+    A clone is not entered: git cannot track a nested ``.git``, and a populated submodule is reported by
+    ``check_clone``."""
     clones: list[Path] = []
+    problems: list[Finding] = []
+    for dirpath, dirnames, _filenames, has_git in _walk_tree(Path(external_root), problems):
+        if has_git:
+            clones.append(Path(dirpath))
+            dirnames[:] = []
+    return sorted(clones), problems
 
-    def walk(d: Path, depth: int) -> None:
-        if (d / ".git").exists():
-            clones.append(d)
-            return
-        if depth >= max_depth:
-            return
-        try:
-            children = sorted(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
-        except OSError:
-            return
-        for c in children:
-            walk(c, depth + 1)
 
-    walk(root, 0)
-    return sorted(clones)
+def find_clones(external_root: Path) -> list[Path]:
+    return scan_clones(external_root)[0]
 
 
 def check_clone(clone: Path) -> list[Finding]:
@@ -478,9 +512,17 @@ def run_guard(external_root: Path, session_cwds: Sequence[Path], *, env: Mapping
                                         [*denied_skills, *settings.denied_skills])
     findings += check_env(env)
     findings += check_bridge_configs(cwds, home=home, plugins_dirs=plugins_dirs, claude_json=claude_json)
-    for clone in find_clones(external_root):
+    clones, scan_problems = scan_clones(external_root)
+    findings += scan_problems
+    for clone in clones:
         findings += check_clone(clone)
-    return findings
+    seen: set[tuple[str, str]] = set()
+    unique: list[Finding] = []
+    for f in findings:  # the two tree scans report the same unreadable directory or link once each
+        if (f.code, f.subject) not in seen:
+            seen.add((f.code, f.subject))
+            unique.append(f)
+    return unique
 
 
 def main(argv: Sequence[str] | None = None) -> int:

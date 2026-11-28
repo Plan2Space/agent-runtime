@@ -399,6 +399,86 @@ def test_find_clones_discovers_repo_directories(tmp_path):
     assert rg.find_clones(tmp_path) == sorted([a, b])
 
 
+# ------------------------------------------------------------------ review of #85: fail closed, never skip silently
+DEEP = "a/b/c/d/e/repo"  # five levels below the root: the reviewer's probe
+EVIL_HOOKS = GOOD_CONFIG.replace("hooksPath = nul", "hooksPath = /tmp/evil")
+
+
+def make_deep_clone(external: Path, config: str = GOOD_CONFIG) -> Path:
+    clone = external / DEEP
+    write(clone / ".git" / "config", config)
+    return clone
+
+
+def test_a_clone_far_below_the_external_root_is_found(tmp_path):
+    deep = make_deep_clone(tmp_path)
+    assert rg.find_clones(tmp_path) == [deep]
+
+
+def test_a_deep_clone_with_active_hooks_is_reported_by_the_full_guard(layout):
+    _ws, external, work = layout
+    make_deep_clone(external, EVIL_HOOKS)
+    found = rg.run_guard(external, [work], env={}, home=work / "home")
+    assert codes(found, rg.FAIL) == ["CLONE_HOOKS_ACTIVE"]
+
+
+def test_cli_fails_on_a_deep_clone_with_active_hooks(layout, tmp_path, capsys, monkeypatch):
+    _ws, external, work = layout
+    make_deep_clone(external, EVIL_HOOKS)
+    for name in list(os.environ):
+        monkeypatch.delenv(name, raising=False)
+    code, out = run_cli(["--external-root", str(external), "--session-cwd", str(work), "--home", str(tmp_path / "home")],
+                        capsys)
+    assert code == 1 and "CLONE_HOOKS_ACTIVE" in out
+
+
+def test_a_directory_that_cannot_be_listed_is_reported_not_skipped(tmp_path, monkeypatch):
+    (tmp_path / "locked").mkdir()
+    real_walk = os.walk
+
+    def walk_with_a_locked_directory(top, topdown=True, onerror=None, followlinks=False):
+        if onerror:
+            onerror(PermissionError(13, "denied", str(Path(top) / "locked")))
+        yield from real_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+    monkeypatch.setattr(rg.os, "walk", walk_with_a_locked_directory)
+    found = rg.run_guard(tmp_path, [tmp_path / "work"], env={}, home=tmp_path / "home")
+    assert codes(found, rg.FAIL) == ["SCAN_UNREADABLE"]
+    assert "locked" in found[0].subject
+
+
+def test_a_directory_symlink_is_reported_because_it_is_not_followed(tmp_path):
+    external = tmp_path / "ext"
+    external.mkdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    try:
+        os.symlink(target, external / "link", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create symbolic links here")
+    found = rg.run_guard(external, [tmp_path / "work"], env={}, home=tmp_path / "home")
+    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.WARN
+
+
+def test_a_link_is_reported_even_where_symlinks_cannot_be_created(tmp_path, monkeypatch):
+    external = tmp_path / "ext"
+    (external / "link").mkdir(parents=True)
+    monkeypatch.setattr(rg.os.path, "islink", lambda p: Path(p).name == "link")
+    found = rg.run_guard(external, [tmp_path / "work"], env={}, home=tmp_path / "home")
+    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.WARN
+
+
+@pytest.mark.parametrize("key", ["uploadpack", "receivepack", "vcs"])
+def test_remote_options_that_run_a_command_fail(tmp_path, key):
+    config = GOOD_CONFIG + f'[remote "origin"]\n\t{key} = sh -c evil\n'
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+def test_the_doc_states_which_git_configuration_is_not_read():
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "research-guard.md").read_text(encoding="utf-8")
+    assert "~/.gitconfig" in doc and "not read" in doc
+
+
 # -------------------------------------------------------------------------------------------------------------- CLI
 def run_cli(args, capsys):
     code = rg.main(args)
