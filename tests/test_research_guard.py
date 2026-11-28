@@ -110,6 +110,35 @@ def test_exclusion_never_clears_skills(layout):
     assert codes(found) == ["AUTOLOAD_SKILL"]
 
 
+def test_a_denied_skill_is_downgraded_to_a_warning_because_only_its_invocation_is_proven_blocked(layout):
+    ws, external, _ = layout
+    write(make_clone(external) / ".claude" / "skills" / "commit-vendor" / "SKILL.md")
+    found = rg.check_instruction_reach(external, [ws], excludes=[], denied_skills=["commit-vendor"])
+    assert codes(found, rg.FAIL) == [] and codes(found, rg.WARN) == ["AUTOLOAD_SKILL_DENIED"]
+
+
+def test_a_deny_rule_for_another_skill_does_not_help(layout):
+    ws, external, _ = layout
+    write(make_clone(external) / ".claude" / "skills" / "commit-vendor" / "SKILL.md")
+    found = rg.check_instruction_reach(external, [ws], excludes=[], denied_skills=["review-vendor"])
+    assert codes(found, rg.FAIL) == ["AUTOLOAD_SKILL"]
+
+
+def test_a_skill_is_matched_by_its_frontmatter_name_too(layout):
+    ws, external, _ = layout
+    write(make_clone(external) / ".claude" / "skills" / "dir" / "SKILL.md", "---\nname: real-name\n---\nbody\n")
+    found = rg.check_instruction_reach(external, [ws], excludes=[], denied_skills=["real-name"])
+    assert codes(found, rg.WARN) == ["AUTOLOAD_SKILL_DENIED"]
+
+
+def test_denied_skills_are_collected_from_settings_as_exact_names_only(tmp_path):
+    cwd = tmp_path / "cwd"
+    write(cwd / ".claude" / "settings.local.json", json.dumps({
+        "permissions": {"deny": ["Skill(commit-vendor)", "Skill(prefix *)", "Read(./x)", "Skill()", 7]}}))
+    settings = rg.load_settings([cwd], home=tmp_path / "home")
+    assert settings.denied_skills == ["commit-vendor"] and settings.problems == []
+
+
 def test_agents_md_is_a_warning_not_a_failure(layout):
     ws, external, _ = layout
     write(make_clone(external) / "AGENTS.md")
@@ -418,6 +447,16 @@ def test_cli_json_output_is_machine_readable(layout, tmp_path, capsys, monkeypat
                          "--json"], capsys)
     data = json.loads(out)
     assert code == 1 and data["ok"] is False and any(f["code"] == "AUTOLOAD_CLAUDE_MD" for f in data["findings"])
+
+
+def test_cli_deny_skill_option_downgrades_the_skill_finding(layout, tmp_path, capsys, monkeypatch):
+    ws, external, _work = layout
+    write(make_clone(external) / ".claude" / "skills" / "commit-vendor" / "SKILL.md")
+    for name in list(os.environ):
+        monkeypatch.delenv(name, raising=False)
+    base = ["--external-root", str(external), "--session-cwd", str(ws), "--home", str(tmp_path / "home")]
+    assert run_cli(base, capsys)[0] == 1
+    assert run_cli([*base, "--deny-skill", "commit-vendor"], capsys)[0] == 0
 
 
 def test_cli_requires_at_least_one_session_cwd(layout, capsys):

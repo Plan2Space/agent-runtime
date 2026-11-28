@@ -8,7 +8,7 @@ no script of a studied repository) and it never prints the value of an environme
 
 | | Question | Findings |
 |---|---|---|
-| (a) | Is an instruction file of a studied repository reachable from the directory an agent session is launched in? | `AUTOLOAD_CLAUDE_MD`, `AUTOLOAD_RULE`, `AUTOLOAD_SKILL`, `SESSION_CWD_INSIDE_CLONE` (fail); `AGENTS_MD_REACHABLE`, `MCP_JSON_NESTED` (warn) |
+| (a) | Is an instruction file of a studied repository reachable from the directory an agent session is launched in? | `AUTOLOAD_CLAUDE_MD`, `AUTOLOAD_RULE`, `AUTOLOAD_SKILL`, `SESSION_CWD_INSIDE_CLONE` (fail); `AUTOLOAD_SKILL_DENIED`, `AGENTS_MD_REACHABLE`, `MCP_JSON_NESTED` (warn) |
 | (b) | Does the environment handed to a research process carry credentials or ambient authority? | `ENV_CREDENTIAL`, `ENV_AMBIENT_AUTHORITY`, `ENV_SECRET_LIKE_NAME` |
 | (c) | Is anything configured that would start the SAIE bridge? | `SAIE_BRIDGE_CONFIGURED`, `SAIE_BRIDGE_INSTALLED`, `SAIE_BRIDGE_PORT_FILE` |
 | (d) | Is each clone inert? | `CLONE_HOOKS_ACTIVE`, `CLONE_HOOK_FILE`, `CLONE_PUSH_ENABLED`, `CLONE_SUBMODULE_INITIALIZED`, `CLONE_UNSAFE_CONFIG`, `CLONE_GIT_REDIRECT` |
@@ -18,7 +18,7 @@ that runs the guard:
 
 ```
 python -m agent_runtime.research_guard --external-root <dir with the clones> --session-cwd <dir the session starts in> \
-    [--exclude <claudeMdExcludes pattern in effect>] [--settings <extra settings file>] \
+    [--exclude <claudeMdExcludes pattern in effect>] [--deny-skill <name>] [--settings <extra settings file>] \
     [--plugins-dir <SketchUp Plugins dir>] [--strict] [--json]
 ```
 
@@ -37,6 +37,7 @@ calling the `Skill` tool.
 | Session launched in a **sibling** directory (not an ancestor) | nothing loaded, with absolute or relative paths |
 | Tool used | `Read` and `Write` load; shell reads and `Grep` did not |
 | `claudeMdExcludes` | stops `CLAUDE.md` and rules for forward-slash and backslash absolute globs; a `CLAUDE.md`-only pattern leaves rules loaded; **does not stop skills** |
+| `permissions.deny` `Skill(name)` | blocks the invocation (3 of 3 runs, "blocked by permission rules"); whether the description still reaches the context was **not** verified, so the guard reports it as a warning (`AUTOLOAD_SKILL_DENIED`) and not as clean |
 | `AGENTS.md` | not loaded |
 | `.claude/settings.json` below the launch directory | not applied (its hook did not run) |
 | Session launched **inside** the directory with `.claude/settings.json` | applied; its hook ran in headless (`-p`) mode with no trust prompt |

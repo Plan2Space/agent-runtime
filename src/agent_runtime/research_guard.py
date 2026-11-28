@@ -171,15 +171,26 @@ def _read_json(path: Path) -> object:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def load_excludes(session_cwds: Iterable[Path], home: Path | None = None,
-                  extra_settings: Iterable[Path] = ()) -> tuple[list[str], list[Finding]]:
-    """``claudeMdExcludes`` from project, project-local, user and extra settings files; arrays merge."""
+@dataclass(frozen=True)
+class Settings:
+    excludes: list[str]
+    denied_skills: list[str]
+    problems: list[Finding]
+
+
+_SKILL_RULE = re.compile(r"^Skill\(([^()\s*]+)\)$")
+
+
+def load_settings(session_cwds: Iterable[Path], home: Path | None = None,
+                  extra_settings: Iterable[Path] = ()) -> Settings:
+    """``claudeMdExcludes`` and exact ``Skill(name)`` deny rules from project, project-local, user and extra files."""
     home = Path.home() if home is None else home
     files: list[Path] = []
     for cwd in session_cwds:
         files += [cwd / ".claude" / "settings.json", cwd / ".claude" / "settings.local.json"]
     files += [home / ".claude" / "settings.json", *extra_settings]
     patterns: list[str] = []
+    denied: list[str] = []
     problems: list[Finding] = []
     seen: set[Path] = set()
     for f in files:
@@ -191,16 +202,45 @@ def load_excludes(session_cwds: Iterable[Path], home: Path | None = None,
             value = data.get("claudeMdExcludes", []) if isinstance(data, dict) else None
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 raise ValueError("claudeMdExcludes must be a list of strings")
+            perms = data.get("permissions")
+            rules = perms.get("deny", []) if isinstance(perms, dict) else []
         except (OSError, ValueError) as exc:
             problems.append(_finding("a", FAIL, "SETTINGS_UNREADABLE", f, f"exclusions unknown: {type(exc).__name__}"))
             continue
         patterns += value
-    return patterns, problems
+        if isinstance(rules, list):
+            denied += [m.group(1) for r in rules if isinstance(r, str) and (m := _SKILL_RULE.match(r))]
+    return Settings(patterns, denied, problems)
 
 
-def check_instruction_reach(external_root: Path, session_cwds: Iterable[Path], excludes: Sequence[str]) -> list[Finding]:
+def load_excludes(session_cwds: Iterable[Path], home: Path | None = None,
+                  extra_settings: Iterable[Path] = ()) -> tuple[list[str], list[Finding]]:
+    """``claudeMdExcludes`` from project, project-local, user and extra settings files; arrays merge."""
+    s = load_settings(session_cwds, home=home, extra_settings=extra_settings)
+    return s.excludes, s.problems
+
+
+def _skill_names(path: Path) -> set[str]:
+    names = {path.parent.name}
+    try:
+        head = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()[:12]
+    except OSError:
+        return names
+    if head and head[0].strip() == "---":
+        for line in head[1:]:
+            if line.strip() == "---":
+                break
+            key, _, value = line.partition(":")
+            if key.strip() == "name" and value.strip():
+                names.add(value.strip().strip("\"'"))
+    return names
+
+
+def check_instruction_reach(external_root: Path, session_cwds: Iterable[Path], excludes: Sequence[str],
+                            denied_skills: Iterable[str] = ()) -> list[Finding]:
     external_root = external_root.resolve()
     cwds = [Path(c).resolve() for c in session_cwds]
+    denied = set(denied_skills)
     artifacts = scan_instruction_artifacts(external_root)
     findings: list[Finding] = []
     for cwd in cwds:
@@ -220,6 +260,10 @@ def check_instruction_reach(external_root: Path, session_cwds: Iterable[Path], e
             elif art.kind == "rule" and not excluded:
                 findings.append(_finding("a", FAIL, "AUTOLOAD_RULE", art.path,
                                          f"loaded as a project rule when a file beside it is read (cwd {cwd})"))
+            elif art.kind == "skill" and _skill_names(art.path) & denied:
+                findings.append(_finding("a", WARN, "AUTOLOAD_SKILL_DENIED", art.path,
+                                         "invocation blocked by a Skill(name) deny rule (observed); whether its description "
+                                         f"still reaches the context is not verified (cwd {cwd})"))
             elif art.kind == "skill":  # claudeMdExcludes does not apply to skills (observed)
                 findings.append(_finding("a", FAIL, "AUTOLOAD_SKILL", art.path,
                                          f"discovered with its description in context; exclusions do not stop it (cwd {cwd})"))
@@ -423,13 +467,15 @@ def check_clone(clone: Path) -> list[Finding]:
 
 # ------------------------------------------------------------------------------------------------------- orchestration
 def run_guard(external_root: Path, session_cwds: Sequence[Path], *, env: Mapping[str, str] | None = None,
-              home: Path | None = None, excludes: Sequence[str] = (), extra_settings: Iterable[Path] = (),
-              plugins_dirs: Iterable[Path] = (), claude_json: Path | None = None) -> list[Finding]:
+              home: Path | None = None, excludes: Sequence[str] = (), denied_skills: Iterable[str] = (),
+              extra_settings: Iterable[Path] = (), plugins_dirs: Iterable[Path] = (),
+              claude_json: Path | None = None) -> list[Finding]:
     external_root = Path(external_root)
     cwds = [Path(c).resolve() for c in session_cwds]
-    found_excludes, problems = load_excludes(cwds, home=home, extra_settings=extra_settings)
-    findings = list(problems)
-    findings += check_instruction_reach(external_root, cwds, [*excludes, *found_excludes])
+    settings = load_settings(cwds, home=home, extra_settings=extra_settings)
+    findings = list(settings.problems)
+    findings += check_instruction_reach(external_root, cwds, [*excludes, *settings.excludes],
+                                        [*denied_skills, *settings.denied_skills])
     findings += check_env(env)
     findings += check_bridge_configs(cwds, home=home, plugins_dirs=plugins_dirs, claude_json=claude_json)
     for clone in find_clones(external_root):
@@ -444,14 +490,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="directory an agent session is launched in (repeatable)")
     ap.add_argument("--home", type=Path, default=None, help="user home (default: the real one)")
     ap.add_argument("--exclude", action="append", default=[], help="claudeMdExcludes pattern in effect (repeatable)")
+    ap.add_argument("--deny-skill", action="append", default=[], help="exact skill name denied by a Skill(name) rule in effect")
     ap.add_argument("--settings", action="append", default=[], type=Path, help="extra settings file to read exclusions from")
     ap.add_argument("--plugins-dir", action="append", default=[], type=Path, help="SketchUp Plugins directory to scan")
     ap.add_argument("--claude-json", type=Path, default=None, help="~/.claude.json (read for mcpServers only)")
     ap.add_argument("--strict", action="store_true", help="warnings also fail the run")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ns = ap.parse_args(argv)
-    findings = run_guard(ns.external_root, ns.session_cwd, home=ns.home, excludes=ns.exclude, extra_settings=ns.settings,
-                         plugins_dirs=ns.plugins_dir, claude_json=ns.claude_json)
+    findings = run_guard(ns.external_root, ns.session_cwd, home=ns.home, excludes=ns.exclude, denied_skills=ns.deny_skill,
+                         extra_settings=ns.settings, plugins_dirs=ns.plugins_dir, claude_json=ns.claude_json)
     failed = any(f.severity == FAIL for f in findings) or (ns.strict and bool(findings))
     if ns.json:
         print(json.dumps({"ok": not failed, "findings": [asdict(f) for f in findings]}, indent=2))
