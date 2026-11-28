@@ -57,7 +57,8 @@ _UNSAFE_SECTION_KEYS = {
     "include": frozenset({"path"}),
     "includeif": frozenset({"path"}),
     "filter": frozenset({"clean", "smudge", "process"}),
-    "diff": frozenset({"textconv", "command"}),
+    "diff": frozenset({"textconv", "command", "external"}),
+    "gpg": frozenset({"program"}),
     "merge": frozenset({"driver"}),
     "remote": frozenset({"uploadpack", "receivepack", "vcs"}),  # run a command on fetch / push / through a helper
 }
@@ -411,6 +412,9 @@ def check_bridge_configs(session_cwds: Iterable[Path], home: Path | None = None,
 
 
 # ------------------------------------------------------------------------------------------------------------ (d)
+_SECTION_HEADER = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]\s*(.*)$')
+
+
 def _parse_git_config(text: str) -> list[tuple[str, str | None, str, str]]:
     entries: list[tuple[str, str | None, str, str]] = []
     section: str | None = None
@@ -420,9 +424,16 @@ def _parse_git_config(text: str) -> list[tuple[str, str | None, str, str]]:
         if not line or line[0] in "#;":
             continue
         if line.startswith("["):
-            m = re.match(r'\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]', line)
-            section, sub = (m.group(1).lower(), m.group(2)) if m else (None, None)
-            continue
+            m = _SECTION_HEADER.match(line)
+            if not m:
+                section, sub = None, None
+                continue
+            section, sub = m.group(1).lower(), m.group(2)
+            if sub is None and "." in section:  # old style: [section.subsection]
+                section, sub = section.split(".", 1)
+            line = m.group(3).strip()  # a key may follow the header on the same line
+            if not line or line[0] in "#;":
+                continue
         if section is None:
             continue
         key, sep, value = line.partition("=")
@@ -473,10 +484,14 @@ def check_clone(clone: Path) -> list[Finding]:
                 findings.append(_finding("d", FAIL, "CLONE_HOOK_FILE", hook, "executable hook file inside .git/hooks"))
 
     remotes = sorted({sub for s, sub, _k, _v in entries if s == "remote" and sub})
-    for remote in remotes:
-        push = cfg.get(("remote", remote, "pushurl"))
-        if push is None or not _PUSH_DISABLED.match(push):
+    for remote in remotes:  # git pushes to EVERY pushurl, so each value must be disabled, not just the last one
+        pushes = [v for s, sub, k, v in entries if s == "remote" and sub == remote and k == "pushurl"]
+        if not pushes or not all(_PUSH_DISABLED.match(p) for p in pushes):
             findings.append(_finding("d", FAIL, "CLONE_PUSH_ENABLED", clone, f"remote '{remote}' has no disabled pushurl"))
+    for s, sub, k, v in entries:
+        if s == "remote" and k in ("url", "pushurl") and v.strip().strip('"').lower().startswith("ext::"):
+            findings.append(_finding("d", FAIL, "CLONE_UNSAFE_CONFIG", git / "config",
+                                     f"remote.{sub}.{k} uses the ext:: transport, which runs a command"))
 
     modules = git / "modules"
     if modules.is_dir() and any(p.is_file() for p in modules.rglob("*")):
@@ -484,13 +499,16 @@ def check_clone(clone: Path) -> list[Finding]:
     if any(s == "submodule" for s, _sub, _k, _v in entries):
         findings.append(_finding("d", FAIL, "CLONE_SUBMODULE_INITIALIZED", git / "config", "submodule registered in .git/config"))
     gitmodules = clone / ".gitmodules"
-    if gitmodules.is_file():
+    if gitmodules.exists():
         try:
-            for s, _sub, k, v in _parse_git_config(gitmodules.read_text(encoding="utf-8-sig", errors="replace")):
+            module_entries = _parse_git_config(gitmodules.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            findings.append(_finding("d", FAIL, "CLONE_CONFIG_UNREADABLE", gitmodules,
+                                     "cannot read .gitmodules: submodule paths unknown"))
+        else:
+            for s, _sub, k, v in module_entries:
                 if s == "submodule" and k == "path" and (clone / v / ".git").exists():
                     findings.append(_finding("d", FAIL, "CLONE_SUBMODULE_INITIALIZED", clone / v, "submodule checkout is populated"))
-        except OSError:
-            pass
 
     for s, sub, k, _v in entries:
         if (s == "core" and k in _UNSAFE_CORE_KEYS) or k in _UNSAFE_SECTION_KEYS.get(s, frozenset()):

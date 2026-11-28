@@ -474,6 +474,41 @@ def test_remote_options_that_run_a_command_fail(tmp_path, key):
     assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
 
 
+# ------------------------------------------- same class, found on self-review: a parser or a rule that fails open
+def test_an_unreadable_gitmodules_fails_instead_of_being_ignored(tmp_path):
+    clone = make_clone(tmp_path)
+    (clone / ".gitmodules").mkdir()  # reading a directory raises OSError
+    assert codes(rg.check_clone(clone), rg.FAIL) == ["CLONE_CONFIG_UNREADABLE"]
+
+
+def test_old_style_subsection_header_is_understood(tmp_path):
+    config = "[core]\n\thooksPath = nul\n[remote.origin]\n\turl = https://example.invalid/o/r.git\n"
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_PUSH_ENABLED"]
+
+
+def test_a_key_on_the_same_line_as_its_section_header_is_read(tmp_path):
+    config = GOOD_CONFIG.replace("[core]\n\thooksPath = nul\n", "[core] hooksPath = nul\n[core] fsmonitor = ./evil.sh\n")
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+def test_git_pushes_to_every_pushurl_so_one_real_url_among_disabled_ones_fails(tmp_path):
+    config = GOOD_CONFIG.replace(
+        "\tpushurl = DISABLED_READ_ONLY_RESEARCH_CLONE\n",
+        "\tpushurl = https://example.invalid/o/r.git\n\tpushurl = DISABLED_READ_ONLY_RESEARCH_CLONE\n")
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_PUSH_ENABLED"]
+
+
+@pytest.mark.parametrize("header,key", [("diff", "external"), ('gpg "x509"', "program"), ("gpg", "program")])
+def test_other_keys_that_run_a_program_fail(tmp_path, header, key):
+    config = GOOD_CONFIG + f"[{header}]\n\t{key} = ./evil.sh\n"
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+def test_an_ext_transport_url_runs_a_command_and_fails(tmp_path):
+    config = GOOD_CONFIG.replace("https://example.invalid/o/r.git", "ext::sh -c evil %G")
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
 def test_the_doc_states_which_git_configuration_is_not_read():
     doc = (Path(__file__).resolve().parents[1] / "docs" / "research-guard.md").read_text(encoding="utf-8")
     assert "~/.gitconfig" in doc and "not read" in doc

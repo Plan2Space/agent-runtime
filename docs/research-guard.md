@@ -27,9 +27,13 @@ no script of a studied repository) and it never prints the value of an environme
   `GIT_DIR`, `GIT_WORK_TREE` and `GIT_SSH_COMMAND`). A global `core.hooksPath` does not defeat (d), because the clone's own
   value must be the null device and the local value takes precedence; a command-running key set **only** globally is not seen.
 - **Command-running keys.** `core.{fsmonitor,sshCommand,editor,pager,askpass,gitProxy}`, `credential.helper`,
-  `include.path`, `includeIf.*.path`, `filter.*.{clean,smudge,process}`, `diff.*.{textconv,command}`, `merge.*.driver` and
-  `remote.*.{uploadpack,receivepack,vcs}` (the last three run a command on fetch, push or through a remote helper). The
-  list is **not exhaustive**.
+  `include.path`, `includeIf.*.path`, `filter.*.{clean,smudge,process}`, `diff.external`, `diff.*.{textconv,command}`,
+  `gpg.program`, `gpg.*.program`, `merge.*.driver`, `remote.*.{uploadpack,receivepack,vcs}` (the last three run a command on
+  fetch, push or through a remote helper) and a remote URL on the `ext::` transport. The list is **not exhaustive**
+  (aliases and `pager.*` run only when someone invokes them and are not examined).
+- **Push.** Git pushes to **every** `pushurl`; each one of a remote must be disabled, not only the last. An unreadable
+  `.gitmodules` is `CLONE_CONFIG_UNREADABLE` (fail), and a section header with a key on the same line or in the old
+  `[section.subsection]` form is read like any other.
 
 Run it with the environment the research process will receive, because (b) inspects the environment of the process
 that runs the guard:
