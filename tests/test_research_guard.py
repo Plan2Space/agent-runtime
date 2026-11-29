@@ -457,7 +457,7 @@ def test_a_directory_symlink_is_reported_because_it_is_not_followed(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("cannot create symbolic links here")
     found = rg.run_guard(external, [tmp_path / "work"], env={}, home=tmp_path / "home")
-    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.WARN
+    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.FAIL
 
 
 def test_a_link_is_reported_even_where_symlinks_cannot_be_created(tmp_path, monkeypatch):
@@ -465,7 +465,7 @@ def test_a_link_is_reported_even_where_symlinks_cannot_be_created(tmp_path, monk
     (external / "link").mkdir(parents=True)
     monkeypatch.setattr(rg.os.path, "islink", lambda p: Path(p).name == "link")
     found = rg.run_guard(external, [tmp_path / "work"], env={}, home=tmp_path / "home")
-    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.WARN
+    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.FAIL
 
 
 @pytest.mark.parametrize("key", ["uploadpack", "receivepack", "vcs"])
@@ -579,3 +579,31 @@ def test_cli_requires_at_least_one_session_cwd(layout, capsys):
     with pytest.raises(SystemExit) as exc:
         rg.main(["--external-root", str(external)])
     assert exc.value.code == 2
+
+
+# ------------------------------------------------------------------------------------------- review of #86 (independent)
+def test_url_rewriting_to_ext_or_redirecting_the_push_is_a_failure(tmp_path):
+    for sect in ('[url "ext::sh -c evil %G"]\n\tinsteadOf = https://example.invalid/\n',
+                 '[url "https://evil.invalid/"]\n\tpushInsteadOf = https://example.invalid/\n'):
+        clone = make_clone(tmp_path, f"c{abs(hash(sect))}", config=GOOD_CONFIG + sect)
+        assert "CLONE_UNSAFE_CONFIG" in codes(rg.check_clone(clone), rg.FAIL)
+
+
+def test_config_worktree_is_checked_too(tmp_path):
+    clone = make_clone(tmp_path)
+    (clone / ".git" / "config.worktree").write_text("[core]\n\tfsmonitor = ./evil\n", encoding="utf-8")
+    assert "CLONE_UNSAFE_CONFIG" in codes(rg.check_clone(clone), rg.FAIL)
+
+
+def test_a_disabled_marker_glued_to_a_url_is_not_disabled(tmp_path):
+    cfg = GOOD_CONFIG.replace("DISABLED_READ_ONLY_RESEARCH_CLONE", "DISABLEDhttps://evil.invalid/r.git")
+    assert "CLONE_PUSH_ENABLED" in codes(rg.check_clone(make_clone(tmp_path, config=cfg)), rg.FAIL)
+    cfg = GOOD_CONFIG.replace("DISABLED_READ_ONLY_RESEARCH_CLONE", "DISABLED/evil")
+    assert "CLONE_PUSH_ENABLED" in codes(rg.check_clone(make_clone(tmp_path, "other", config=cfg)), rg.FAIL)
+
+
+def test_two_unsafe_keys_in_one_config_are_both_reported_by_the_guard(tmp_path):
+    cfg = GOOD_CONFIG + "[core]\n\tfsmonitor = ./a\n\tsshCommand = ./b\n"
+    clone = make_clone(tmp_path, config=cfg)
+    findings = rg.run_guard(tmp_path, [tmp_path / "session"], env={}, home=tmp_path / "home")
+    assert sum(1 for f in findings if f.code == "CLONE_UNSAFE_CONFIG" and f.subject == str(clone / ".git" / "config")) == 2

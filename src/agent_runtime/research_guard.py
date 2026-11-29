@@ -35,7 +35,8 @@ OBSERVED_CLAUDE_CODE_VERSION = "2.1.158"
 
 # ``core.hooksPath`` must be the null device: that is how a clone is told "no hooks, ever".
 _NULL_DEVICES = frozenset({"nul", "/dev/null"})
-_PUSH_DISABLED = re.compile(r"^(DISABLED|no_push$|nul$)", re.IGNORECASE)
+# "DISABLED..." must be a bare marker word: "DISABLEDhttps://x/y" or "DISABLED/x" would be a relative path git can use
+_PUSH_DISABLED = re.compile(r"^(DISABLED[A-Za-z0-9_ -]*|no_push|nul)$", re.IGNORECASE)
 
 # Same shape as ``agent_runtime.agents.tools._SECRET_ENV`` (kept local so this module stays importable on its own).
 _CREDENTIAL_NAME = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY$|CREDENTIAL)", re.IGNORECASE)
@@ -177,7 +178,8 @@ def _walk_tree(root: Path, problems: list[Finding]) -> Iterator[tuple[str, list[
                 continue
             full = os.path.join(dirpath, d)
             if _is_link(full):
-                problems.append(_finding("scan", WARN, "SCAN_LINK_NOT_FOLLOWED", full,
+                # fail closed: a clone behind a link (symlink or Windows junction) would never be examined
+                problems.append(_finding("scan", FAIL, "SCAN_LINK_NOT_FOLLOWED", full,
                                          "directory link not followed: whatever it points to was not checked"))
             else:
                 kept.append(d)
@@ -471,6 +473,12 @@ def check_clone(clone: Path) -> list[Finding]:
         entries = _parse_git_config((git / "config").read_text(encoding="utf-8-sig", errors="replace"))
     except OSError:
         return [_finding("d", FAIL, "CLONE_CONFIG_UNREADABLE", git / "config", "cannot read .git/config")]
+    wt_config = git / "config.worktree"  # read when extensions.worktreeConfig is on; checked whenever it exists
+    if wt_config.exists():
+        try:
+            entries += _parse_git_config(wt_config.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            return [_finding("d", FAIL, "CLONE_CONFIG_UNREADABLE", wt_config, "cannot read .git/config.worktree")]
     cfg = {(s, sub, k): v for s, sub, k, v in entries}
 
     hooks_path = cfg.get(("core", None, "hookspath"))
@@ -492,6 +500,11 @@ def check_clone(clone: Path) -> list[Finding]:
         if s == "remote" and k in ("url", "pushurl") and v.strip().strip('"').lower().startswith("ext::"):
             findings.append(_finding("d", FAIL, "CLONE_UNSAFE_CONFIG", git / "config",
                                      f"remote.{sub}.{k} uses the ext:: transport, which runs a command"))
+
+    for s, sub, k, _v in entries:  # URL rewriting can turn a clean-looking remote into ext:: or redirect the push
+        if s == "url" and k in ("insteadof", "pushinsteadof"):
+            findings.append(_finding("d", FAIL, "CLONE_UNSAFE_CONFIG", git / "config",
+                                     f"url.{sub}.{k} rewrites remote URLs and can reach the ext:: transport or re-enable push"))
 
     modules = git / "modules"
     if modules.is_dir() and any(p.is_file() for p in modules.rglob("*")):
@@ -537,8 +550,8 @@ def run_guard(external_root: Path, session_cwds: Sequence[Path], *, env: Mapping
     seen: set[tuple[str, str]] = set()
     unique: list[Finding] = []
     for f in findings:  # the two tree scans report the same unreadable directory or link once each
-        if (f.code, f.subject) not in seen:
-            seen.add((f.code, f.subject))
+        if (f.code, f.subject, f.detail) not in seen:  # distinct findings on one file are all kept
+            seen.add((f.code, f.subject, f.detail))
             unique.append(f)
     return unique
 

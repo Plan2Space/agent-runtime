@@ -12,13 +12,13 @@ no script of a studied repository) and it never prints the value of an environme
 | (b) | Does the environment handed to a research process carry credentials or ambient authority? | `ENV_CREDENTIAL`, `ENV_AMBIENT_AUTHORITY`, `ENV_SECRET_LIKE_NAME` |
 | (c) | Is anything configured that would start the SAIE bridge? | `SAIE_BRIDGE_CONFIGURED`, `SAIE_BRIDGE_INSTALLED`, `SAIE_BRIDGE_PORT_FILE` |
 | (d) | Is each clone inert? | `CLONE_HOOKS_ACTIVE`, `CLONE_HOOK_FILE`, `CLONE_PUSH_ENABLED`, `CLONE_SUBMODULE_INITIALIZED`, `CLONE_UNSAFE_CONFIG`, `CLONE_GIT_REDIRECT` |
-| scan | Was the whole tree looked at? | `SCAN_UNREADABLE` (fail); `SCAN_LINK_NOT_FOLLOWED` (warn) |
+| scan | Was the whole tree looked at? | `SCAN_UNREADABLE` (fail); `SCAN_LINK_NOT_FOLLOWED` (fail) |
 
 ## What it scans, and what it never reads
 
 - **The tree.** The scans of (a) and (d) walk `--external-root` at **any depth**, with no limit. A directory that cannot be
   listed is `SCAN_UNREADABLE` (fail), and a directory link (a symbolic link; on Windows also a junction or mount point) is
-  **not followed** and is reported as `SCAN_LINK_NOT_FOLLOWED` (warn): the guard does not skip a place without saying so.
+  **not followed** and is reported as `SCAN_LINK_NOT_FOLLOWED` (fail): the guard does not skip a place without saying so.
   The first release stopped silently at four levels below the root, so a clone deeper than that passed unexamined. A clone
   is not entered: git cannot track a nested `.git`, and a populated submodule is reported by (d).
 - **Git configuration.** Only each clone's own `.git/config` and `.gitmodules` are read. The global and system git
@@ -78,3 +78,12 @@ the code of the request; `config.rb:70,73` default `auth_token` to empty and `en
 value is read anywhere else in the repository (static reading). `transport.rb:12` listens on the loopback and the
 handshake only checks for a `Sec-WebSocket-Key` header. Until that changes, any configuration that starts the bridge is a
 failure.
+
+## Hardening added after the independent review of #86 (2026-11-29)
+
+- `url.<base>.insteadOf` and `url.<base>.pushInsteadOf` in a clone are a failure (`CLONE_UNSAFE_CONFIG`): they rewrite remote URLs, so a clean-looking remote can become an `ext::` transport or the push can be re-enabled despite a disabled `pushurl`.
+- `.git/config.worktree` is read and checked like `.git/config` (it is used when `extensions.worktreeConfig` is on); unreadable is a failure.
+- A directory link (symlink or Windows junction) is a **failure**, not a warning: whatever sits behind it is never examined, which is the exact "looking away" the guard exists to prevent. Known limit: on Windows the reparse-point attribute also marks cloud-files placeholders (for example OneDrive), which are reported the same way.
+- A `pushurl` is "disabled" only when it is a bare marker word (`DISABLED...`, `no_push`, `nul`); `DISABLEDhttps://x/y` or `DISABLED/x` is a usable relative path and fails.
+- The orchestrator keeps every distinct finding on a file (the dedupe key includes the detail), so two unsafe keys in one config are both reported.
+- Still not covered: global and system git config, `pager.*`/alias entries, and `core.fsmonitor` set only outside the clone. See "What it scans, and what it never reads".
