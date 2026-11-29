@@ -42,6 +42,12 @@ Garantias: reconciliação pela chave antes de todo envio; ACK só do dono do le
 - `fsync_dir(directory)`.
 - `replace_retry(src, dst, tries=100, pause=0.02)`.
 
+### `agent_runtime.design_request` (contrato `design_request/1.x`)
+
+- `validate(doc) -> list[{code, path, message}]`, `DesignRequest.from_dict(doc)` (levanta `DesignRequestError`), `idempotency_key(doc)`, `policy_from_request(req, global_policy, project_overrides)`.
+- Schema: `design_request.v1.schema.json`. Detalhes, compatibilidade e limitações: [../design-request.md](../design-request.md).
+- `policy_from_request` usa `routing.resolve_request_policy`: `cloud_authorized`, `cloud_token_budget` e `auto_escalation` valem só para o pedido.
+
 ## Registros de agente (formato de arquivo, não API Python)
 
 O harness de agentes (`agent_runtime.agents`, S00-05/S00-06) grava dois registros versionados que consumidores leem
