@@ -97,14 +97,27 @@ class Policy:
             raise RoutingError("cloud_authorized and auto_escalation must be real booleans")
         if type(self.cloud_token_budget) is not int or not 0 <= self.cloud_token_budget <= MAX_CLOUD_TOKEN_BUDGET:
             raise RoutingError(f"cloud_token_budget must be an int in [0, {MAX_CLOUD_TOKEN_BUDGET}]")
-        if not 0 <= self.min_success_rate <= 1:
-            raise RoutingError("min_success_rate must be in [0, 1]")
+        if type(self.min_success_rate) not in (int, float) or not 0 <= self.min_success_rate <= 1:
+            raise RoutingError("min_success_rate must be a number in [0, 1]")
+        if self.max_recent_failures is not None and (type(self.max_recent_failures) is not int
+                                                     or self.max_recent_failures < 0):
+            raise RoutingError("max_recent_failures must be None or a non-negative int")
+        if self.manual_executor is not None and (not isinstance(self.manual_executor, str)
+                                                 or not self.manual_executor):
+            raise RoutingError("manual_executor must be None or a non-empty string")
+        if not isinstance(self.preferred, tuple) or not all(isinstance(e, str) for e in self.preferred):
+            raise RoutingError("preferred must be a tuple of executor ids")
         if self.strategy == "MANUAL" and not self.manual_executor:
             raise RoutingError("MANUAL strategy needs manual_executor")
 
 
 def resolve_policy(global_policy: Policy, project_overrides: dict[str, Any] | None) -> Policy:
-    """Project settings override the global policy field by field; unknown keys are rejected."""
+    """LEGACY settings merge: project settings override the global policy field by field; unknown keys are rejected.
+
+    It keeps whatever the global policy and the project carry, **including** ``cloud_authorized``, ``cloud_token_budget``
+    and ``auto_escalation``, so it is for the settings screens only (LF-07). Request paths (Chat, ``design_request``) must
+    use ``resolve_request_policy``, which never inherits an authorization.
+    """
     overrides = dict(project_overrides or {})
     known = {f.name for f in fields(Policy)}
     unknown = set(overrides) - known

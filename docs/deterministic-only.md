@@ -18,6 +18,10 @@ P2S-LOCAL-FIRST-EXECUTION-001; complementa [local-first-routing.md](local-first-
   `TOKENS_CONSUMED` com `measured=0` e `inference_calls=0`. Se o executor reportar qualquer contagem de tokens (inclusive
   negativa), é violação: `inference_calls=1` e a tentativa vira `FAILED` com `INFRA:INFERENCE_IN_DETERMINISTIC_ONLY`.
   Nas outras estratégias o registro não muda.
+- **Contagem de tokens inválida (qualquer executor):** negativa, não inteira ou booleana vira tentativa `FAILED` com
+  `INFRA:INVALID_TOKEN_COUNT`; isso impede que um executor reabasteça o orçamento cloud ou esconda uso. `Policy` valida todos os
+  campos (`min_success_rate`, `max_recent_failures`, `manual_executor`, `preferred`), então uma configuração ruim não nega serviço.
+- **`resolve_policy` é legado:** continua herdando autorização do global e do projeto e serve só às telas de configuração.
 - **Defesa em profundidade:** uma `RoutingDecision` montada à mão com candidato não determinístico é recusada
   (`ROUTING_REFUSED`, `INCONSISTENT_DECISION`) antes de qualquer tentativa.
 - **Rastreabilidade:** `ROUTING_DECIDED` guarda política e candidatos com o motivo; `EXECUTION_COMPLETED` ganhou o
