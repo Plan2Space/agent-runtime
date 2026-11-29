@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Plan2Space/agent-runtime/docs/contracts/design_request.v1.schema.json",
   "title": "design_request v1",
-  "description": "The structured intent that starts a design operation. Composes the engine's room/furnishing/render specs by reference, never replaces them. Structure is described here; cross-field rules (authorization only with LOCAL_FIRST, REFINE/COMPARE need a parent, unique style precedence, unique ids, idempotency_key match, size and depth bounds) are enforced by agent_runtime.design_request.validate. The document is untrusted data: plain JSON, string keys, no NaN, depth <= 12, document <= 256 KiB.",
+  "description": "The structured intent that starts a design operation. Composes the engine's room/furnishing/render specs by reference, never replaces them. Structure is described here; cross-field rules (authorization only with LOCAL_FIRST, REFINE/COMPARE need a parent, unique style precedence, unique ids, idempotency_key match, size and depth bounds) are enforced by agent_runtime.design_request.validate. The document is untrusted data: plain JSON, string keys, no NaN, depth <= 12, document <= 256 KiB. The Python validator is the authority: it matches patterns in full (a pattern ending in $ may accept a trailing newline in a generic validator), accepts ASCII digits only and requires a real calendar date.",
   "type": "object",
   "required": ["schema", "request_id", "created_at", "project_id", "floor_plan_id", "room_id", "conversation_id",
                "operation", "policy", "provenance"],

@@ -13,6 +13,7 @@ Contract file: ``docs/contracts/design_request.v1.schema.json`` (kept in step by
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import re
@@ -63,6 +64,8 @@ MAX_DEPTH = 12
 MAX_STRING = 8192
 MAX_TEXT = 4000
 MAX_LIST = 200
+MAX_NODES = 20_000
+MAX_KEY = 128
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # a token that is safe in a log and as a file name: no ':' (NTFS streams), no path characters, no trailing dot
@@ -70,8 +73,8 @@ _ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?")
 _RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))})
 _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 _MEDIA = re.compile(r"[a-z0-9][a-z0-9.+-]{0,62}/[a-z0-9][a-z0-9.+-]{0,62}")
-_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})")
-_SCHEMA = re.compile(rf"{re.escape(SCHEMA_PREFIX)}(\d+)\.(\d+)")
+_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})")
+_SCHEMA = re.compile(rf"{re.escape(SCHEMA_PREFIX)}([0-9]+)\.([0-9]+)")
 
 
 class DesignRequestError(ValueError):
@@ -94,6 +97,16 @@ def _is_token(value: Any) -> bool:
 def _id(errors, value, path) -> None:
     if not _is_token(value):
         _err(errors, "BAD_ID", path, "must be a stable identifier token (letters, digits, . _ -; no path or ':')")
+
+
+def _valid_time(value: Any) -> bool:
+    if not (isinstance(value, str) and _TIME.fullmatch(value)):
+        return False
+    try:
+        dt.datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _sha(errors, value, path) -> None:
@@ -122,15 +135,20 @@ def _object(errors, value, path, kind) -> bool:
 def _walk(doc: Any, errors: list[dict]) -> None:
     """Structural bounds on untrusted input, iterative so that depth never reaches the interpreter stack."""
     stack = [(doc, "$", 0)]
+    nodes = 0
     while stack:
         value, path, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_NODES:
+            _err(errors, "TOO_LARGE", path, f"more than {MAX_NODES} values")
+            return
         if depth > MAX_DEPTH:
             _err(errors, "TOO_DEEP", path, f"nesting deeper than {MAX_DEPTH}")
             return
         if isinstance(value, dict):
             for key, item in value.items():
-                if not isinstance(key, str):
-                    _err(errors, "BAD_KEY", path, "object keys must be strings")
+                if not isinstance(key, str) or len(key) > MAX_KEY:
+                    _err(errors, "BAD_KEY", path, f"object keys must be strings of at most {MAX_KEY} characters")
                     return
                 stack.append((item, f"{path}.{key}", depth + 1))
         elif isinstance(value, list):
@@ -289,8 +307,8 @@ def _validate(doc: Any) -> list[dict]:
     for key in ("request_id", "project_id", "floor_plan_id", "room_id", "conversation_id"):
         if key in doc:
             _id(errors, doc[key], key)
-    if "created_at" in doc and not (isinstance(doc["created_at"], str) and _TIME.fullmatch(doc["created_at"])):
-        _err(errors, "BAD_TIME", "created_at", "RFC 3339 timestamp with zone")
+    if "created_at" in doc and not _valid_time(doc["created_at"]):
+        _err(errors, "BAD_TIME", "created_at", "a real RFC 3339 timestamp with zone (ASCII digits)")
     if "operation" in doc and doc["operation"] not in OPERATIONS:
         _err(errors, "BAD_OPERATION", "operation", f"must be one of {list(OPERATIONS)}")
 

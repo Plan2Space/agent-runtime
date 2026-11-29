@@ -43,7 +43,9 @@ dado não confiável: só JSON simples (chaves string, sem NaN/Infinity), no má
 strings até 8192 (texto de requisito até 4000), `extensions` até 16 KiB. Ids são tokens estritos (letras, dígitos, `.`, `_`, `-`;
 sem `/`, `\`, `:`, ponto final nem nomes reservados do Windows como `CON` e `NUL`); `sha256` e hora são casados por inteiro
 (sem quebra de linha no fim); `version` é um token de até 64 caracteres; `cloud_token_budget` vai de 0 a 10^9. Os ids de execução
-(`parent_run_id`, `source_artifact.run_id`) seguem a mesma regra: nada que pareça caminho.
+(`parent_run_id`, `source_artifact.run_id`) seguem a mesma regra: nada que pareça caminho. Um id começa com letra ou dígito
+(`_x` e `-x` são recusados de propósito) e só ASCII é aceito. `created_at` precisa ser uma data real (`2026-02-30` é recusada), e o
+documento é percorrido com teto de 20 000 valores e chaves de até 128 caracteres.
 `DesignRequest.from_dict` levanta `DesignRequestError` com essa lista. Códigos: `BAD_TYPE`, `BAD_SCHEMA`,
 `INCOMPATIBLE_MAJOR`, `MISSING_FIELD`, `UNKNOWN_FIELD`, `BAD_ID`, `BAD_TIME`, `BAD_OPERATION`, `BAD_STRATEGY`,
 `BAD_AUTHORIZATION`, `AUTHORIZATION_NOT_APPLICABLE`, `BAD_PROVENANCE`, `BAD_REQUIREMENT`, `BAD_HASH`, `BAD_PURPOSE`,
@@ -129,6 +131,10 @@ Reverter o commit. Nenhum dado migra; o módulo não é importado por código ex
 - A existência dos ids (estilo, material, móvel, ativo) **não** é checada aqui; quem resolve entidades (produto,
   design-library, evidence) valida a existência e a versão. Um id sintaticamente válido pode não existir.
 - Não há validação de tipo real do arquivo de referência nem de tamanho: isso é do módulo de anexos do produto (SPEC R-CF-2).
+- **O validador Python é a autoridade.** Os `pattern` do JSON Schema terminam em `$`, que em alguns validadores genéricos aceita um
+  `
+` final; o `validate` usa casamento total. Use o arquivo de schema para documentação e para ferramentas, não para decidir validade.
+- `resolve_policy` (legado) continua herdando autorização; este contrato usa só `resolve_request_policy`.
 - O arquivo JSON Schema descreve a estrutura e a proibição de campo extra; as regras entre campos (autorização × estratégia,
   pai do refinamento, precedência e ids únicos, chave de idempotência, limites de tamanho e profundidade, nomes reservados do
   Windows) estão no validador Python.

@@ -323,3 +323,30 @@ def test_policy_from_request_revalidates_a_tampered_request():
     forged = DesignRequest(_raw=json.dumps(forged_doc), idempotency_key="0" * 64)
     with pytest.raises(DesignRequestError):
         policy_from_request(forged, GLOBAL)
+
+
+# ------------------------------------------------------------------------------------------------- review 3
+@pytest.mark.parametrize("field,value,code", [
+    ("created_at", "٢٠٢٦-01-01T00:00:00Z", "BAD_TIME"),
+    ("created_at", "2026-13-45T99:99:99Z", "BAD_TIME"),
+    ("created_at", "2026-02-30T10:00:00Z", "BAD_TIME"),
+    ("schema", "design_request/١.٠", "BAD_SCHEMA"),
+])
+def test_dates_and_versions_are_ascii_and_real(field, value, code):
+    assert code in codes(base(**{field: value}))
+
+
+def test_a_real_timestamp_with_zone_or_z_is_accepted():
+    for ts in ("2026-11-29T10:00:00Z", "2026-11-29T10:00:00.123+00:00", "2026-11-29T10:00:00-03:00"):
+        assert validate(base(created_at=ts)) == []
+
+
+def test_node_count_and_key_length_are_bounded_while_walking():
+    wide = {f"k{i}": i for i in range(30000)}
+    assert "TOO_LARGE" in codes(base(preferences=wide))
+    assert "BAD_KEY" in codes(base(preferences={"k" * 200: 1}))
+
+
+def test_ids_may_not_start_with_underscore_or_dash():
+    assert "BAD_ID" in codes(base(room_id="_x"))
+    assert "BAD_ID" in codes(base(room_id="-x"))
