@@ -288,3 +288,31 @@ def test_negative_token_counts_do_not_hide_inference_under_deterministic_only(st
                               store=store)
     assert r.status == "FAILED"
     assert dict(events(store))["TOKENS_CONSUMED"]["inference_calls"] == 1
+
+
+# ------------------------------------------------------------------------------------------- review 3
+def test_negative_or_non_integer_token_counts_never_refill_the_cloud_budget(store):
+    p = Policy(strategy="CLOUD_FIRST", cloud_authorized=True, cloud_token_budget=1000)
+    d = route(TASK, [cloud()], p, RES)
+    r = execute_with_recovery(d, lambda c, fb: AttemptOutcome("SUCCEEDED", tokens_measured=-10**9), store=store)
+    assert r.status == "FAILED" and r.cloud_tokens_measured >= 0
+    errors = [p_.get("error") for t, p_ in events(store) if t == "EXECUTION_ATTEMPT_FAILED"]
+    assert "INFRA:INVALID_TOKEN_COUNT" in errors
+    for bad in (1.5, True, "7"):
+        r = execute_with_recovery(d, lambda c, fb, b=bad: AttemptOutcome("SUCCEEDED", tokens_estimated=b),
+                                  store=store, run_id=f"bad-{bad}")
+        assert r.status == "FAILED"
+
+
+@pytest.mark.parametrize("kw", [
+    {"min_success_rate": True}, {"min_success_rate": "0.5"}, {"max_recent_failures": -1},
+    {"max_recent_failures": True}, {"manual_executor": 5}, {"manual_executor": ""}, {"preferred": ["a"]},
+    {"preferred": (1,)},
+])
+def test_policy_validates_every_field_so_a_bad_setting_cannot_deny_service(kw):
+    with pytest.raises(RoutingError):
+        Policy(**kw)
+
+
+def test_the_legacy_resolve_policy_is_documented_as_inheriting_authorization():
+    assert "LEGACY" in resolve_policy.__doc__ and "resolve_request_policy" in resolve_policy.__doc__

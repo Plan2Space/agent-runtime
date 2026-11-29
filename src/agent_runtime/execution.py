@@ -136,6 +136,11 @@ def execute_with_recovery(decision: RoutingDecision, run_attempt: Callable[[Cand
                 out = run_attempt(cand, feedback)
             except Exception as exc:  # the adapter crashed: still a bounded, recorded failure, never a lost task
                 out = AttemptOutcome("FAILED", error=f"INFRA:RUN_ATTEMPT_RAISED {type(exc).__name__}: {exc}"[:500])
+            bad_tokens = any(v is not None and (type(v) is not int or v < 0)
+                             for v in (out.tokens_measured, out.tokens_estimated))
+            if bad_tokens and not (cand.kind == "deterministic" and det_only):
+                # a negative or non-integer count would refill the cloud budget or hide usage: a failed attempt, any kind
+                out = AttemptOutcome("FAILED", error="INFRA:INVALID_TOKEN_COUNT")
             if cand.kind == "deterministic" and det_only:
                 # a recipe/tool makes no inference call: zero is recorded, and any reported token is a violation
                 used = bool(out.tokens_measured) or bool(out.tokens_estimated)  # negative counts are still "used"
