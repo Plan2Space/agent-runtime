@@ -136,13 +136,13 @@ def execute_with_recovery(decision: RoutingDecision, run_attempt: Callable[[Cand
                 out = run_attempt(cand, feedback)
             except Exception as exc:  # the adapter crashed: still a bounded, recorded failure, never a lost task
                 out = AttemptOutcome("FAILED", error=f"INFRA:RUN_ATTEMPT_RAISED {type(exc).__name__}: {exc}"[:500])
-            if cand.kind == "deterministic":
+            if cand.kind == "deterministic" and det_only:
                 # a recipe/tool makes no inference call: zero is recorded, and any reported token is a violation
-                used = (out.tokens_measured or 0) + (out.tokens_estimated or 0)
+                used = bool(out.tokens_measured) or bool(out.tokens_estimated)  # negative counts are still "used"
                 rec("TOKENS_CONSUMED", {"executor_id": cand.executor_id, "kind": cand.kind,
                                         "measured": out.tokens_measured if used else 0,
                                         "estimated": out.tokens_estimated, "inference_calls": 1 if used else 0})
-                if used and det_only:
+                if used:
                     out = AttemptOutcome("FAILED", error="INFRA:INFERENCE_IN_DETERMINISTIC_ONLY")
             elif out.tokens_measured is not None or out.tokens_estimated is not None:
                 rec("TOKENS_CONSUMED", {"executor_id": cand.executor_id, "kind": cand.kind,

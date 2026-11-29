@@ -14,23 +14,29 @@ P2S-LOCAL-FIRST-EXECUTION-001; complementa [local-first-routing.md](local-first-
 - **Recusa tipada, sem fallback:** sem candidato, `RoutingDecision.to_dict()` ganha `refusal =
   {code: DETERMINISTIC_CAPABILITY_UNAVAILABLE, task_type, fallback: "NONE"}` (campo aditivo, só nesta estratégia) e
   `execute_with_recovery` grava `ROUTING_REFUSED` com esse `refusal` e devolve `REFUSED`. Nenhuma tentativa ocorre.
-- **Zero inferência no registro:** para candidato determinístico a execução grava sempre `TOKENS_CONSUMED` com
-  `measured=0` e `inference_calls=0`. Se o executor determinístico reportar tokens, em `DETERMINISTIC_ONLY` isso é
-  violação: `inference_calls=1` e a tentativa vira `FAILED` com `INFRA:INFERENCE_IN_DETERMINISTIC_ONLY`.
+- **Zero inferência no registro (só em `DETERMINISTIC_ONLY`):** para candidato determinístico a execução grava
+  `TOKENS_CONSUMED` com `measured=0` e `inference_calls=0`. Se o executor reportar qualquer contagem de tokens (inclusive
+  negativa), é violação: `inference_calls=1` e a tentativa vira `FAILED` com `INFRA:INFERENCE_IN_DETERMINISTIC_ONLY`.
+  Nas outras estratégias o registro não muda.
 - **Defesa em profundidade:** uma `RoutingDecision` montada à mão com candidato não determinístico é recusada
   (`ROUTING_REFUSED`, `INCONSISTENT_DECISION`) antes de qualquer tentativa.
 - **Rastreabilidade:** `ROUTING_DECIDED` guarda política e candidatos com o motivo; `EXECUTION_COMPLETED` ganhou o
   campo aditivo `reason`; o executor efetivo continua em `executed_by` e `executed_by_kind`.
 - **`resolve_request_policy(global, project_overrides, request_authorization)`:** `cloud_authorized`,
-  `cloud_token_budget` e `auto_escalation` (`PER_REQUEST_FIELDS`) são zerados no global e nos overrides do projeto e só
-  entram pelo terceiro argumento. Um pedido seguinte sem concessão não herda autorização. `resolve_policy` segue como
+  `cloud_token_budget` e `auto_escalation` (`PER_REQUEST_FIELDS`) são zerados no global; **override de projeto que os traga
+  é rejeitado** (`RoutingError`, não descartado em silêncio); só entram pelo terceiro argumento. A concessão é validada
+  com rigor: dict, booleanos reais, orçamento inteiro em `[0, MAX_CLOUD_TOKEN_BUDGET]` (10^9). `"false"`, `1`, `None`,
+  `True` como orçamento e iteráveis de pares são recusados. `Policy` também recusa flags não booleanas e orçamento fora da faixa.
+  Um pedido seguinte sem concessão não herda autorização. `resolve_policy` segue como
   estava, para as telas de configuração (LF-07); caminhos de pedido (Chat, `design_request`) usam a função nova.
 
 ## Compatibilidade
 
-As cinco estratégias anteriores, a ordem dos candidatos, os códigos de rejeição existentes e os fatos do EventStore não
-mudam. Acréscimos: um valor de estratégia, o campo opcional `refusal`, o campo `reason` em `EXECUTION_COMPLETED` e o fato
-`TOKENS_CONSUMED` para candidato determinístico (antes não era gravado quando o executor não reportava tokens).
+As cinco estratégias anteriores, a ordem dos candidatos, os códigos de rejeição e os tipos de fato do EventStore não mudam.
+Acréscimos aditivos: um valor de estratégia, o campo opcional `refusal` (só em `DETERMINISTIC_ONLY`), o campo `reason` em
+`EXECUTION_COMPLETED` (em todas as estratégias) e o fato `TOKENS_CONSUMED` com `inference_calls` para candidato determinístico
+(só em `DETERMINISTIC_ONLY`). Endurecimento: `Policy` agora recusa flags não booleanas e `cloud_token_budget` acima de 10^9;
+quem passava `1` em vez de `True` precisa corrigir.
 
 ## AS-IS
 
