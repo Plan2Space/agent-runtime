@@ -24,7 +24,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -35,7 +35,8 @@ OBSERVED_CLAUDE_CODE_VERSION = "2.1.158"
 
 # ``core.hooksPath`` must be the null device: that is how a clone is told "no hooks, ever".
 _NULL_DEVICES = frozenset({"nul", "/dev/null"})
-_PUSH_DISABLED = re.compile(r"^(DISABLED|no_push$|nul$)", re.IGNORECASE)
+# "DISABLED..." must be a bare marker word: "DISABLEDhttps://x/y" or "DISABLED/x" would be a relative path git can use
+_PUSH_DISABLED = re.compile(r"^(DISABLED[A-Za-z0-9_ -]*|no_push|nul)$", re.IGNORECASE)
 
 # Same shape as ``agent_runtime.agents.tools._SECRET_ENV`` (kept local so this module stays importable on its own).
 _CREDENTIAL_NAME = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY$|CREDENTIAL)", re.IGNORECASE)
@@ -57,8 +58,10 @@ _UNSAFE_SECTION_KEYS = {
     "include": frozenset({"path"}),
     "includeif": frozenset({"path"}),
     "filter": frozenset({"clean", "smudge", "process"}),
-    "diff": frozenset({"textconv", "command"}),
+    "diff": frozenset({"textconv", "command", "external"}),
+    "gpg": frozenset({"program"}),
     "merge": frozenset({"driver"}),
+    "remote": frozenset({"uploadpack", "receivepack", "vcs"}),  # run a command on fetch / push / through a helper
 }
 
 
@@ -147,10 +150,47 @@ def _classify(path: Path) -> _Artifact | None:
     return None
 
 
-def scan_instruction_artifacts(external_root: Path) -> list[_Artifact]:
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: symlink, junction or mount point on Windows
+
+
+def _is_link(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & _REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def _walk_tree(root: Path, problems: list[Finding]) -> Iterator[tuple[str, list[str], list[str], bool]]:
+    """``os.walk`` that never skips silently: a directory that cannot be listed, or a directory link that is not
+    followed, becomes a finding in ``problems``. Yields ``(dirpath, dirnames, filenames, has_git)``; the caller may
+    prune ``dirnames`` in place. ``.git`` itself is never entered."""
+    def unreadable(err: OSError) -> None:
+        problems.append(_finding("scan", FAIL, "SCAN_UNREADABLE", getattr(err, "filename", None) or root,
+                                 f"directory could not be listed ({type(err).__name__}): nothing below it was checked"))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
+        has_git = ".git" in dirnames or ".git" in filenames
+        kept = []
+        for d in sorted(dirnames):
+            if d == ".git":
+                continue
+            full = os.path.join(dirpath, d)
+            if _is_link(full):
+                # fail closed: a clone behind a link (symlink or Windows junction) would never be examined
+                problems.append(_finding("scan", FAIL, "SCAN_LINK_NOT_FOLLOWED", full,
+                                         "directory link not followed: whatever it points to was not checked"))
+            else:
+                kept.append(d)
+        dirnames[:] = kept
+        yield dirpath, dirnames, filenames, has_git
+
+
+def scan_instruction_artifacts(external_root: Path, problems: list[Finding] | None = None) -> list[_Artifact]:
     found: list[_Artifact] = []
-    for dirpath, dirnames, filenames in os.walk(external_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+    sink = problems if problems is not None else []
+    for dirpath, _dirnames, filenames, _has_git in _walk_tree(Path(external_root), sink):
         for fn in sorted(filenames):
             art = _classify(Path(dirpath) / fn)
             if art:
@@ -241,8 +281,8 @@ def check_instruction_reach(external_root: Path, session_cwds: Iterable[Path], e
     external_root = external_root.resolve()
     cwds = [Path(c).resolve() for c in session_cwds]
     denied = set(denied_skills)
-    artifacts = scan_instruction_artifacts(external_root)
     findings: list[Finding] = []
+    artifacts = scan_instruction_artifacts(external_root, findings)
     for cwd in cwds:
         if _inside_clone(cwd, external_root):
             findings.append(_finding(
@@ -374,6 +414,9 @@ def check_bridge_configs(session_cwds: Iterable[Path], home: Path | None = None,
 
 
 # ------------------------------------------------------------------------------------------------------------ (d)
+_SECTION_HEADER = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]\s*(.*)$')
+
+
 def _parse_git_config(text: str) -> list[tuple[str, str | None, str, str]]:
     entries: list[tuple[str, str | None, str, str]] = []
     section: str | None = None
@@ -383,9 +426,16 @@ def _parse_git_config(text: str) -> list[tuple[str, str | None, str, str]]:
         if not line or line[0] in "#;":
             continue
         if line.startswith("["):
-            m = re.match(r'\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]', line)
-            section, sub = (m.group(1).lower(), m.group(2)) if m else (None, None)
-            continue
+            m = _SECTION_HEADER.match(line)
+            if not m:
+                section, sub = None, None
+                continue
+            section, sub = m.group(1).lower(), m.group(2)
+            if sub is None and "." in section:  # old style: [section.subsection]
+                section, sub = section.split(".", 1)
+            line = m.group(3).strip()  # a key may follow the header on the same line
+            if not line or line[0] in "#;":
+                continue
         if section is None:
             continue
         key, sep, value = line.partition("=")
@@ -393,25 +443,22 @@ def _parse_git_config(text: str) -> list[tuple[str, str | None, str, str]]:
     return entries
 
 
-def find_clones(external_root: Path, max_depth: int = 4) -> list[Path]:
-    root = Path(external_root)
+def scan_clones(external_root: Path) -> tuple[list[Path], list[Finding]]:
+    """Every directory below ``external_root`` (at any depth) that holds a ``.git``, plus what could not be scanned.
+
+    A clone is not entered: git cannot track a nested ``.git``, and a populated submodule is reported by
+    ``check_clone``."""
     clones: list[Path] = []
+    problems: list[Finding] = []
+    for dirpath, dirnames, _filenames, has_git in _walk_tree(Path(external_root), problems):
+        if has_git:
+            clones.append(Path(dirpath))
+            dirnames[:] = []
+    return sorted(clones), problems
 
-    def walk(d: Path, depth: int) -> None:
-        if (d / ".git").exists():
-            clones.append(d)
-            return
-        if depth >= max_depth:
-            return
-        try:
-            children = sorted(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
-        except OSError:
-            return
-        for c in children:
-            walk(c, depth + 1)
 
-    walk(root, 0)
-    return sorted(clones)
+def find_clones(external_root: Path) -> list[Path]:
+    return scan_clones(external_root)[0]
 
 
 def check_clone(clone: Path) -> list[Finding]:
@@ -426,6 +473,12 @@ def check_clone(clone: Path) -> list[Finding]:
         entries = _parse_git_config((git / "config").read_text(encoding="utf-8-sig", errors="replace"))
     except OSError:
         return [_finding("d", FAIL, "CLONE_CONFIG_UNREADABLE", git / "config", "cannot read .git/config")]
+    wt_config = git / "config.worktree"  # read when extensions.worktreeConfig is on; checked whenever it exists
+    if wt_config.exists():
+        try:
+            entries += _parse_git_config(wt_config.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            return [_finding("d", FAIL, "CLONE_CONFIG_UNREADABLE", wt_config, "cannot read .git/config.worktree")]
     cfg = {(s, sub, k): v for s, sub, k, v in entries}
 
     hooks_path = cfg.get(("core", None, "hookspath"))
@@ -439,10 +492,19 @@ def check_clone(clone: Path) -> list[Finding]:
                 findings.append(_finding("d", FAIL, "CLONE_HOOK_FILE", hook, "executable hook file inside .git/hooks"))
 
     remotes = sorted({sub for s, sub, _k, _v in entries if s == "remote" and sub})
-    for remote in remotes:
-        push = cfg.get(("remote", remote, "pushurl"))
-        if push is None or not _PUSH_DISABLED.match(push):
+    for remote in remotes:  # git pushes to EVERY pushurl, so each value must be disabled, not just the last one
+        pushes = [v for s, sub, k, v in entries if s == "remote" and sub == remote and k == "pushurl"]
+        if not pushes or not all(_PUSH_DISABLED.match(p) for p in pushes):
             findings.append(_finding("d", FAIL, "CLONE_PUSH_ENABLED", clone, f"remote '{remote}' has no disabled pushurl"))
+    for s, sub, k, v in entries:
+        if s == "remote" and k in ("url", "pushurl") and v.strip().strip('"').lower().startswith("ext::"):
+            findings.append(_finding("d", FAIL, "CLONE_UNSAFE_CONFIG", git / "config",
+                                     f"remote.{sub}.{k} uses the ext:: transport, which runs a command"))
+
+    for s, sub, k, _v in entries:  # URL rewriting can turn a clean-looking remote into ext:: or redirect the push
+        if s == "url" and k in ("insteadof", "pushinsteadof"):
+            findings.append(_finding("d", FAIL, "CLONE_UNSAFE_CONFIG", git / "config",
+                                     f"url.{sub}.{k} rewrites remote URLs and can reach the ext:: transport or re-enable push"))
 
     modules = git / "modules"
     if modules.is_dir() and any(p.is_file() for p in modules.rglob("*")):
@@ -450,13 +512,16 @@ def check_clone(clone: Path) -> list[Finding]:
     if any(s == "submodule" for s, _sub, _k, _v in entries):
         findings.append(_finding("d", FAIL, "CLONE_SUBMODULE_INITIALIZED", git / "config", "submodule registered in .git/config"))
     gitmodules = clone / ".gitmodules"
-    if gitmodules.is_file():
+    if gitmodules.exists():
         try:
-            for s, _sub, k, v in _parse_git_config(gitmodules.read_text(encoding="utf-8-sig", errors="replace")):
+            module_entries = _parse_git_config(gitmodules.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            findings.append(_finding("d", FAIL, "CLONE_CONFIG_UNREADABLE", gitmodules,
+                                     "cannot read .gitmodules: submodule paths unknown"))
+        else:
+            for s, _sub, k, v in module_entries:
                 if s == "submodule" and k == "path" and (clone / v / ".git").exists():
                     findings.append(_finding("d", FAIL, "CLONE_SUBMODULE_INITIALIZED", clone / v, "submodule checkout is populated"))
-        except OSError:
-            pass
 
     for s, sub, k, _v in entries:
         if (s == "core" and k in _UNSAFE_CORE_KEYS) or k in _UNSAFE_SECTION_KEYS.get(s, frozenset()):
@@ -478,9 +543,17 @@ def run_guard(external_root: Path, session_cwds: Sequence[Path], *, env: Mapping
                                         [*denied_skills, *settings.denied_skills])
     findings += check_env(env)
     findings += check_bridge_configs(cwds, home=home, plugins_dirs=plugins_dirs, claude_json=claude_json)
-    for clone in find_clones(external_root):
+    clones, scan_problems = scan_clones(external_root)
+    findings += scan_problems
+    for clone in clones:
         findings += check_clone(clone)
-    return findings
+    seen: set[tuple[str, str]] = set()
+    unique: list[Finding] = []
+    for f in findings:  # the two tree scans report the same unreadable directory or link once each
+        if (f.code, f.subject, f.detail) not in seen:  # distinct findings on one file are all kept
+            seen.add((f.code, f.subject, f.detail))
+            unique.append(f)
+    return unique
 
 
 def main(argv: Sequence[str] | None = None) -> int:

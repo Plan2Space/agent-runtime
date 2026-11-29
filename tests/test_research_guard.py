@@ -399,6 +399,121 @@ def test_find_clones_discovers_repo_directories(tmp_path):
     assert rg.find_clones(tmp_path) == sorted([a, b])
 
 
+# ------------------------------------------------------------------ review of #85: fail closed, never skip silently
+DEEP = "a/b/c/d/e/repo"  # five levels below the root: the reviewer's probe
+EVIL_HOOKS = GOOD_CONFIG.replace("hooksPath = nul", "hooksPath = /tmp/evil")
+
+
+def make_deep_clone(external: Path, config: str = GOOD_CONFIG) -> Path:
+    clone = external / DEEP
+    write(clone / ".git" / "config", config)
+    return clone
+
+
+def test_a_clone_far_below_the_external_root_is_found(tmp_path):
+    deep = make_deep_clone(tmp_path)
+    assert rg.find_clones(tmp_path) == [deep]
+
+
+def test_a_deep_clone_with_active_hooks_is_reported_by_the_full_guard(layout):
+    _ws, external, work = layout
+    make_deep_clone(external, EVIL_HOOKS)
+    found = rg.run_guard(external, [work], env={}, home=work / "home")
+    assert codes(found, rg.FAIL) == ["CLONE_HOOKS_ACTIVE"]
+
+
+def test_cli_fails_on_a_deep_clone_with_active_hooks(layout, tmp_path, capsys, monkeypatch):
+    _ws, external, work = layout
+    make_deep_clone(external, EVIL_HOOKS)
+    for name in list(os.environ):
+        monkeypatch.delenv(name, raising=False)
+    code, out = run_cli(["--external-root", str(external), "--session-cwd", str(work), "--home", str(tmp_path / "home")],
+                        capsys)
+    assert code == 1 and "CLONE_HOOKS_ACTIVE" in out
+
+
+def test_a_directory_that_cannot_be_listed_is_reported_not_skipped(tmp_path, monkeypatch):
+    (tmp_path / "locked").mkdir()
+    real_walk = os.walk
+
+    def walk_with_a_locked_directory(top, topdown=True, onerror=None, followlinks=False):
+        if onerror:
+            onerror(PermissionError(13, "denied", str(Path(top) / "locked")))
+        yield from real_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+    monkeypatch.setattr(rg.os, "walk", walk_with_a_locked_directory)
+    found = rg.run_guard(tmp_path, [tmp_path / "work"], env={}, home=tmp_path / "home")
+    assert codes(found, rg.FAIL) == ["SCAN_UNREADABLE"]
+    assert "locked" in found[0].subject
+
+
+def test_a_directory_symlink_is_reported_because_it_is_not_followed(tmp_path):
+    external = tmp_path / "ext"
+    external.mkdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    try:
+        os.symlink(target, external / "link", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create symbolic links here")
+    found = rg.run_guard(external, [tmp_path / "work"], env={}, home=tmp_path / "home")
+    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.FAIL
+
+
+def test_a_link_is_reported_even_where_symlinks_cannot_be_created(tmp_path, monkeypatch):
+    external = tmp_path / "ext"
+    (external / "link").mkdir(parents=True)
+    monkeypatch.setattr(rg.os.path, "islink", lambda p: Path(p).name == "link")
+    found = rg.run_guard(external, [tmp_path / "work"], env={}, home=tmp_path / "home")
+    assert codes(found) == ["SCAN_LINK_NOT_FOLLOWED"] and found[0].severity == rg.FAIL
+
+
+@pytest.mark.parametrize("key", ["uploadpack", "receivepack", "vcs"])
+def test_remote_options_that_run_a_command_fail(tmp_path, key):
+    config = GOOD_CONFIG + f'[remote "origin"]\n\t{key} = sh -c evil\n'
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+# ------------------------------------------- same class, found on self-review: a parser or a rule that fails open
+def test_an_unreadable_gitmodules_fails_instead_of_being_ignored(tmp_path):
+    clone = make_clone(tmp_path)
+    (clone / ".gitmodules").mkdir()  # reading a directory raises OSError
+    assert codes(rg.check_clone(clone), rg.FAIL) == ["CLONE_CONFIG_UNREADABLE"]
+
+
+def test_old_style_subsection_header_is_understood(tmp_path):
+    config = "[core]\n\thooksPath = nul\n[remote.origin]\n\turl = https://example.invalid/o/r.git\n"
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_PUSH_ENABLED"]
+
+
+def test_a_key_on_the_same_line_as_its_section_header_is_read(tmp_path):
+    config = GOOD_CONFIG.replace("[core]\n\thooksPath = nul\n", "[core] hooksPath = nul\n[core] fsmonitor = ./evil.sh\n")
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+def test_git_pushes_to_every_pushurl_so_one_real_url_among_disabled_ones_fails(tmp_path):
+    config = GOOD_CONFIG.replace(
+        "\tpushurl = DISABLED_READ_ONLY_RESEARCH_CLONE\n",
+        "\tpushurl = https://example.invalid/o/r.git\n\tpushurl = DISABLED_READ_ONLY_RESEARCH_CLONE\n")
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_PUSH_ENABLED"]
+
+
+@pytest.mark.parametrize("header,key", [("diff", "external"), ('gpg "x509"', "program"), ("gpg", "program")])
+def test_other_keys_that_run_a_program_fail(tmp_path, header, key):
+    config = GOOD_CONFIG + f"[{header}]\n\t{key} = ./evil.sh\n"
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+def test_an_ext_transport_url_runs_a_command_and_fails(tmp_path):
+    config = GOOD_CONFIG.replace("https://example.invalid/o/r.git", "ext::sh -c evil %G")
+    assert codes(rg.check_clone(make_clone(tmp_path, config=config)), rg.FAIL) == ["CLONE_UNSAFE_CONFIG"]
+
+
+def test_the_doc_states_which_git_configuration_is_not_read():
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "research-guard.md").read_text(encoding="utf-8")
+    assert "~/.gitconfig" in doc and "not read" in doc
+
+
 # -------------------------------------------------------------------------------------------------------------- CLI
 def run_cli(args, capsys):
     code = rg.main(args)
@@ -464,3 +579,31 @@ def test_cli_requires_at_least_one_session_cwd(layout, capsys):
     with pytest.raises(SystemExit) as exc:
         rg.main(["--external-root", str(external)])
     assert exc.value.code == 2
+
+
+# ------------------------------------------------------------------------------------------- review of #86 (independent)
+def test_url_rewriting_to_ext_or_redirecting_the_push_is_a_failure(tmp_path):
+    for sect in ('[url "ext::sh -c evil %G"]\n\tinsteadOf = https://example.invalid/\n',
+                 '[url "https://evil.invalid/"]\n\tpushInsteadOf = https://example.invalid/\n'):
+        clone = make_clone(tmp_path, f"c{abs(hash(sect))}", config=GOOD_CONFIG + sect)
+        assert "CLONE_UNSAFE_CONFIG" in codes(rg.check_clone(clone), rg.FAIL)
+
+
+def test_config_worktree_is_checked_too(tmp_path):
+    clone = make_clone(tmp_path)
+    (clone / ".git" / "config.worktree").write_text("[core]\n\tfsmonitor = ./evil\n", encoding="utf-8")
+    assert "CLONE_UNSAFE_CONFIG" in codes(rg.check_clone(clone), rg.FAIL)
+
+
+def test_a_disabled_marker_glued_to_a_url_is_not_disabled(tmp_path):
+    cfg = GOOD_CONFIG.replace("DISABLED_READ_ONLY_RESEARCH_CLONE", "DISABLEDhttps://evil.invalid/r.git")
+    assert "CLONE_PUSH_ENABLED" in codes(rg.check_clone(make_clone(tmp_path, config=cfg)), rg.FAIL)
+    cfg = GOOD_CONFIG.replace("DISABLED_READ_ONLY_RESEARCH_CLONE", "DISABLED/evil")
+    assert "CLONE_PUSH_ENABLED" in codes(rg.check_clone(make_clone(tmp_path, "other", config=cfg)), rg.FAIL)
+
+
+def test_two_unsafe_keys_in_one_config_are_both_reported_by_the_guard(tmp_path):
+    cfg = GOOD_CONFIG + "[core]\n\tfsmonitor = ./a\n\tsshCommand = ./b\n"
+    clone = make_clone(tmp_path, config=cfg)
+    findings = rg.run_guard(tmp_path, [tmp_path / "session"], env={}, home=tmp_path / "home")
+    assert sum(1 for f in findings if f.code == "CLONE_UNSAFE_CONFIG" and f.subject == str(clone / ".git" / "config")) == 2
