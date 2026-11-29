@@ -22,6 +22,7 @@ Extraído na reorganização FP-062:
 - Epic: https://github.com/Plan2Space/sketchup-mcp/issues/675
 - Matriz PR → issue: [docs/migration/pr-issue-matrix.md](docs/migration/pr-issue-matrix.md)
 - Decisão de estratégia: [docs/adr/0001-extraction-strategy.md](docs/adr/0001-extraction-strategy.md)
+- Roteamento Local First: [docs/local-first-routing.md](docs/local-first-routing.md); estratégia `DETERMINISTIC_ONLY` e autorização por pedido: [docs/deterministic-only.md](docs/deterministic-only.md) e [ADR 0002](docs/adr/0002-deterministic-only-strategy.md)
 
 ## Desenvolvimento
 

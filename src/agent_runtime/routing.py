@@ -22,7 +22,11 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
 DECISION_SCHEMA = "routing_decision/1.0"
-STRATEGIES = frozenset({"LOCAL_FIRST", "LOCAL_ONLY", "HYBRID", "CLOUD_FIRST", "MANUAL"})
+STRATEGIES = frozenset({"DETERMINISTIC_ONLY", "LOCAL_FIRST", "LOCAL_ONLY", "HYBRID", "CLOUD_FIRST", "MANUAL"})
+# Authorization to use an external provider is per request, never inherited (SPEC P2S-STUDIO-CHAT-FIRST-001 §5.1).
+PER_REQUEST_FIELDS = ("cloud_authorized", "cloud_token_budget", "auto_escalation")
+DETERMINISTIC_UNAVAILABLE = "DETERMINISTIC_CAPABILITY_UNAVAILABLE"
+MAX_CLOUD_TOKEN_BUDGET = 10**9  # a ceiling no request can exceed; larger budgets are a configuration error
 KINDS = frozenset({"deterministic", "local", "cloud"})
 RISKS = ("LOW", "MEDIUM", "HIGH")
 
@@ -89,16 +93,31 @@ class Policy:
     def __post_init__(self) -> None:
         if self.strategy not in STRATEGIES:
             raise RoutingError(f"unknown strategy {self.strategy!r}")
-        if not isinstance(self.cloud_token_budget, int) or self.cloud_token_budget < 0:
-            raise RoutingError("cloud_token_budget must be a non-negative int")
-        if not 0 <= self.min_success_rate <= 1:
-            raise RoutingError("min_success_rate must be in [0, 1]")
+        if type(self.cloud_authorized) is not bool or type(self.auto_escalation) is not bool:
+            raise RoutingError("cloud_authorized and auto_escalation must be real booleans")
+        if type(self.cloud_token_budget) is not int or not 0 <= self.cloud_token_budget <= MAX_CLOUD_TOKEN_BUDGET:
+            raise RoutingError(f"cloud_token_budget must be an int in [0, {MAX_CLOUD_TOKEN_BUDGET}]")
+        if type(self.min_success_rate) not in (int, float) or not 0 <= self.min_success_rate <= 1:
+            raise RoutingError("min_success_rate must be a number in [0, 1]")
+        if self.max_recent_failures is not None and (type(self.max_recent_failures) is not int
+                                                     or self.max_recent_failures < 0):
+            raise RoutingError("max_recent_failures must be None or a non-negative int")
+        if self.manual_executor is not None and (not isinstance(self.manual_executor, str)
+                                                 or not self.manual_executor):
+            raise RoutingError("manual_executor must be None or a non-empty string")
+        if not isinstance(self.preferred, tuple) or not all(isinstance(e, str) for e in self.preferred):
+            raise RoutingError("preferred must be a tuple of executor ids")
         if self.strategy == "MANUAL" and not self.manual_executor:
             raise RoutingError("MANUAL strategy needs manual_executor")
 
 
 def resolve_policy(global_policy: Policy, project_overrides: dict[str, Any] | None) -> Policy:
-    """Project settings override the global policy field by field; unknown keys are rejected."""
+    """LEGACY settings merge: project settings override the global policy field by field; unknown keys are rejected.
+
+    It keeps whatever the global policy and the project carry, **including** ``cloud_authorized``, ``cloud_token_budget``
+    and ``auto_escalation``, so it is for the settings screens only (LF-07). Request paths (Chat, ``design_request``) must
+    use ``resolve_request_policy``, which never inherits an authorization.
+    """
     overrides = dict(project_overrides or {})
     known = {f.name for f in fields(Policy)}
     unknown = set(overrides) - known
@@ -133,10 +152,44 @@ class RoutingDecision:
         t["tools"] = sorted(t["tools"])
         p = asdict(self.policy)
         p["preferred"] = list(p["preferred"])
-        return {"schema": DECISION_SCHEMA, "task": t, "policy": p,
-                "chosen": asdict(self.chosen) if self.chosen else None,
-                "candidates": [asdict(c) for c in self.candidates],
-                "rejected": dict(sorted(self.rejected.items()))}
+        out = {"schema": DECISION_SCHEMA, "task": t, "policy": p,
+               "chosen": asdict(self.chosen) if self.chosen else None,
+               "candidates": [asdict(c) for c in self.candidates],
+               "rejected": dict(sorted(self.rejected.items()))}
+        if self.policy.strategy == "DETERMINISTIC_ONLY" and self.chosen is None:
+            # additive and only for the new strategy: a structured, typed refusal, never a silent fallback
+            out["refusal"] = {"code": DETERMINISTIC_UNAVAILABLE, "task_type": self.task.task_type,
+                              "fallback": "NONE"}
+        return out
+
+
+def resolve_request_policy(global_policy: Policy, project_overrides: dict[str, Any] | None = None,
+                           request_authorization: dict[str, Any] | None = None) -> Policy:
+    """Policy for ONE request: external authorization comes only from ``request_authorization``.
+
+    ``cloud_authorized``, ``cloud_token_budget`` and ``auto_escalation`` are reset to ``False``/``0``/``False`` in the
+    global policy, so an authorization given for an earlier request never allows external execution for a later one.
+    Project overrides must not carry them (rejected, not silently dropped, so a wrong setting is visible). The grant
+    is validated strictly: a dict with real booleans and an int budget in ``[0, MAX_CLOUD_TOKEN_BUDGET]``.
+    Unknown keys and malformed values raise ``RoutingError``.
+    """
+    if project_overrides is not None and not isinstance(project_overrides, dict):
+        raise RoutingError("project overrides must be a dict")
+    if request_authorization is not None and not isinstance(request_authorization, dict):
+        raise RoutingError("request authorization must be a dict")
+    overrides = dict(project_overrides or {})
+    stored = sorted(set(overrides) & set(PER_REQUEST_FIELDS))
+    if stored:
+        raise RoutingError(f"project settings cannot carry per-request authorization {stored}")
+    if "preferred" in overrides and not isinstance(overrides["preferred"], (list, tuple)):
+        raise RoutingError("preferred must be a list or tuple")
+    base = replace(resolve_policy(global_policy, overrides),
+                   cloud_authorized=False, cloud_token_budget=0, auto_escalation=False)
+    grant = dict(request_authorization or {})
+    unknown = set(grant) - set(PER_REQUEST_FIELDS)
+    if unknown:
+        raise RoutingError(f"unknown request authorization keys {sorted(unknown)}")
+    return replace(base, **grant)  # Policy.__post_init__ rejects non-bool flags and out-of-range budgets
 
 
 def _local_reject(ex: Executor, task: Task, policy: Policy, res: Resources,
@@ -161,7 +214,7 @@ def _local_reject(ex: Executor, task: Task, policy: Policy, res: Resources,
 
 
 def _cloud_reject(ex: Executor, task: Task, policy: Policy) -> str | None:
-    if policy.strategy == "LOCAL_ONLY":
+    if policy.strategy in ("LOCAL_ONLY", "DETERMINISTIC_ONLY"):
         return "STRATEGY_EXCLUDES_CLOUD"
     if not policy.cloud_authorized:
         return "CLOUD_NOT_AUTHORIZED"
@@ -191,11 +244,33 @@ def _manual(task: Task, executors: list[Executor], policy: Policy, res: Resource
     return RoutingDecision(task, policy, (Candidate(eid, ex.kind, "MANUAL", "user-selected executor"),), {})
 
 
+def _deterministic_only(task: Task, executors: list[Executor], policy: Policy) -> RoutingDecision:
+    """Only recipes/tools of the engine. No local model and no cloud is ever a candidate, whatever the policy says."""
+    rejected: dict[str, str] = {}
+    det: list[Candidate] = []
+    for ex in sorted(executors, key=lambda e: e.executor_id):
+        if ex.kind == "deterministic":
+            if task.task_type not in ex.recipes:
+                rejected[ex.executor_id] = "NO_RECIPE_FOR_TASK_TYPE"
+            elif not ex.available:
+                rejected[ex.executor_id] = "UNAVAILABLE"
+            else:
+                det.append(Candidate(ex.executor_id, ex.kind, "DETERMINISTIC", "recipe automates task type"))
+        elif ex.kind == "local":
+            rejected[ex.executor_id] = "STRATEGY_EXCLUDES_LOCAL"
+        else:
+            rejected[ex.executor_id] = "STRATEGY_EXCLUDES_CLOUD"
+    return RoutingDecision(task, policy, tuple(det), rejected)
+
+
 def route(task: Task, executors: list[Executor], policy: Policy, resources: Resources, *,
           recent_failures: dict | None = None) -> RoutingDecision:
     """``recent_failures``: {(executor_id, task_type): count} from the local executor's failure records."""
     if policy.strategy == "MANUAL":
         return _manual(task, executors, policy, resources)
+
+    if policy.strategy == "DETERMINISTIC_ONLY":
+        return _deterministic_only(task, executors, policy)
 
     rejected: dict[str, str] = {}
     det: list[Candidate] = []

@@ -94,8 +94,18 @@ def execute_with_recovery(decision: RoutingDecision, run_attempt: Callable[[Cand
     recovery = recovery or Recovery()
     rec = _Recorder(store, decision.task.task_id, run_id or uuid.uuid4().hex)
     rec("ROUTING_DECIDED", decision.to_dict())
+    det_only = decision.policy.strategy == "DETERMINISTIC_ONLY"
     if decision.chosen is None:
-        rec("ROUTING_REFUSED", {"rejected": dict(sorted(decision.rejected.items()))})
+        refused = {"rejected": dict(sorted(decision.rejected.items()))}
+        if "refusal" in decision.to_dict():  # DETERMINISTIC_ONLY: typed refusal, no fallback
+            refused["refusal"] = decision.to_dict()["refusal"]
+        rec("ROUTING_REFUSED", refused)
+        return ExecutionResult("REFUSED", None, None, 0, 0)
+    if det_only and any(c.kind != "deterministic" for c in decision.candidates):
+        # defence in depth: a hand-built decision must not smuggle a model into a DETERMINISTIC_ONLY run
+        rec("ROUTING_REFUSED", {"rejected": {c.executor_id: "STRATEGY_EXCLUDES_NON_DETERMINISTIC"
+                                             for c in decision.candidates if c.kind != "deterministic"},
+                                "refusal": {"code": "INCONSISTENT_DECISION", "fallback": "NONE"}})
         return ExecutionResult("REFUSED", None, None, 0, 0)
 
     budget = decision.policy.cloud_token_budget
@@ -126,7 +136,20 @@ def execute_with_recovery(decision: RoutingDecision, run_attempt: Callable[[Cand
                 out = run_attempt(cand, feedback)
             except Exception as exc:  # the adapter crashed: still a bounded, recorded failure, never a lost task
                 out = AttemptOutcome("FAILED", error=f"INFRA:RUN_ATTEMPT_RAISED {type(exc).__name__}: {exc}"[:500])
-            if out.tokens_measured is not None or out.tokens_estimated is not None:
+            bad_tokens = any(v is not None and (type(v) is not int or v < 0)
+                             for v in (out.tokens_measured, out.tokens_estimated))
+            if bad_tokens and not (cand.kind == "deterministic" and det_only):
+                # a negative or non-integer count would refill the cloud budget or hide usage: a failed attempt, any kind
+                out = AttemptOutcome("FAILED", error="INFRA:INVALID_TOKEN_COUNT")
+            if cand.kind == "deterministic" and det_only:
+                # a recipe/tool makes no inference call: zero is recorded, and any reported token is a violation
+                used = bool(out.tokens_measured) or bool(out.tokens_estimated)  # negative counts are still "used"
+                rec("TOKENS_CONSUMED", {"executor_id": cand.executor_id, "kind": cand.kind,
+                                        "measured": out.tokens_measured if used else 0,
+                                        "estimated": out.tokens_estimated, "inference_calls": 1 if used else 0})
+                if used:
+                    out = AttemptOutcome("FAILED", error="INFRA:INFERENCE_IN_DETERMINISTIC_ONLY")
+            elif out.tokens_measured is not None or out.tokens_estimated is not None:
                 rec("TOKENS_CONSUMED", {"executor_id": cand.executor_id, "kind": cand.kind,
                                         "measured": out.tokens_measured, "estimated": out.tokens_estimated})
             if cand.kind == "cloud":
@@ -134,7 +157,7 @@ def execute_with_recovery(decision: RoutingDecision, run_attempt: Callable[[Cand
                 cloud_used += out.tokens_measured if out.tokens_measured is not None else (out.tokens_estimated or 0)
             if out.status == "SUCCEEDED":
                 rec("EXECUTION_COMPLETED", {"executed_by": cand.executor_id, "executed_by_kind": cand.kind,
-                                            "tier": cand.tier, "attempts": total,
+                                            "tier": cand.tier, "reason": cand.reason, "attempts": total,
                                             "local_attempts_failed": local_failed})
                 return ExecutionResult("SUCCEEDED", cand.executor_id, cand.kind, total, cloud_used)
             cls = classify_failure(out)
