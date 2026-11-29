@@ -194,11 +194,13 @@ def test_manual_strategy_is_not_affected_by_the_new_strategy():
 GLOBAL = Policy(strategy="LOCAL_FIRST", cloud_authorized=True, cloud_token_budget=5000, auto_escalation=True)
 
 
-def test_request_policy_ignores_authorization_stored_in_global_or_project_settings():
-    p = resolve_request_policy(GLOBAL, {"cloud_authorized": True, "cloud_token_budget": 9999,
-                                        "auto_escalation": True, "strategy": "LOCAL_ONLY"})
+def test_request_policy_resets_the_global_authorization_and_rejects_it_in_project_settings():
+    p = resolve_request_policy(GLOBAL, {"strategy": "LOCAL_ONLY"})
     assert (p.cloud_authorized, p.cloud_token_budget, p.auto_escalation) == (False, 0, False)
     assert p.strategy == "LOCAL_ONLY"  # the rest of the project settings still apply
+    for key, val in (("cloud_authorized", True), ("cloud_token_budget", 9999), ("auto_escalation", True)):
+        with pytest.raises(RoutingError):  # visible, not silently dropped
+            resolve_request_policy(GLOBAL, {key: val})
 
 
 def test_authorization_given_for_one_request_does_not_reach_the_next():
@@ -236,3 +238,53 @@ def test_legacy_resolve_policy_keeps_its_contract_for_the_settings_screens():
     # LF-07 settings (global/project cloud budget) still use resolve_policy; only request paths use the new function
     assert resolve_policy(GLOBAL, {"strategy": "LOCAL_ONLY"}).cloud_token_budget == 5000
     assert set(PER_REQUEST_FIELDS) == {"cloud_authorized", "cloud_token_budget", "auto_escalation"}
+
+
+# ------------------------------------------------------------------------------------------- strict types (review 2)
+@pytest.mark.parametrize("grant", [
+    {"cloud_authorized": "false", "cloud_token_budget": 100},
+    {"cloud_authorized": 1, "cloud_token_budget": 100},
+    {"cloud_authorized": None, "cloud_token_budget": 100},
+    {"cloud_authorized": True, "cloud_token_budget": True},
+    {"cloud_authorized": True, "cloud_token_budget": 1.5},
+    {"cloud_authorized": True, "cloud_token_budget": -1},
+    {"cloud_authorized": True, "cloud_token_budget": 10**12},
+    {"cloud_authorized": True, "cloud_token_budget": 10, "auto_escalation": "yes"},
+])
+def test_a_malformed_grant_is_rejected_never_treated_as_authorized(grant):
+    with pytest.raises(RoutingError):
+        resolve_request_policy(GLOBAL, None, grant)
+
+
+@pytest.mark.parametrize("grant", [[("cloud_authorized", True)], "cloud_authorized", 7])
+def test_the_grant_must_be_a_dict(grant):
+    with pytest.raises(RoutingError):
+        resolve_request_policy(GLOBAL, None, grant)
+
+
+@pytest.mark.parametrize("overrides", [[("strategy", "LOCAL_ONLY")], "x", {"preferred": 5}])
+def test_project_overrides_must_be_a_dict_with_well_typed_values(overrides):
+    with pytest.raises(RoutingError):
+        resolve_request_policy(GLOBAL, overrides)
+
+
+def test_policy_itself_rejects_non_boolean_flags_and_oversized_budgets():
+    for kw in ({"cloud_authorized": "false"}, {"auto_escalation": 1}, {"cloud_token_budget": True},
+               {"cloud_token_budget": 10**12}):
+        with pytest.raises(RoutingError):
+            Policy(**kw)
+
+
+def test_a_deterministic_run_under_other_strategies_keeps_the_previous_event_shape(store):
+    d = route(TASK, [recipe()], Policy(strategy="LOCAL_FIRST"), RES)
+    r = execute_with_recovery(d, lambda c, fb: AttemptOutcome("SUCCEEDED"), store=store)
+    assert r.status == "SUCCEEDED"
+    assert [t for t, _ in events(store)] == ["ROUTING_DECIDED", "EXECUTION_ATTEMPT_STARTED", "EXECUTION_COMPLETED"]
+
+
+def test_negative_token_counts_do_not_hide_inference_under_deterministic_only(store):
+    d = route(TASK, [recipe()], DET_ONLY, RES)
+    r = execute_with_recovery(d, lambda c, fb: AttemptOutcome("SUCCEEDED", tokens_measured=-5, tokens_estimated=5),
+                              store=store)
+    assert r.status == "FAILED"
+    assert dict(events(store))["TOKENS_CONSUMED"]["inference_calls"] == 1
