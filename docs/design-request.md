@@ -29,23 +29,36 @@ roteador existente (`policy_from_request` → `resolve_request_policy`). Não h�
 ## Versionamento e compatibilidade
 
 - `schema = design_request/MAJOR.MINOR`. O leitor aceita o mesmo MAJOR (qualquer MINOR) e recusa outro MAJOR (`INCOMPATIBLE_MAJOR`).
-- Campo desconhecido no topo é erro (`UNKNOWN_FIELD`); dados de terceiros vão em `extensions`, que a validação e a chave ignoram.
-- Mudança que quebra campo existente é MAJOR; campo opcional novo é MINOR.
+- Campo desconhecido é erro (`UNKNOWN_FIELD`) no topo **e em todos os sub-objetos** (política, proveniência, refinamento,
+  validação, itens), como no JSON Schema. Dados que um leitor não conhece vão em `extensions` (até 16 KiB), que a validação e a
+  chave ignoram.
+- Mudança que quebra campo existente é MAJOR; campo opcional novo é MINOR. **Um leitor 1.0 recusa um documento 1.1 que use
+  campo novo no topo ou em sub-objeto** (`UNKNOWN_FIELD`): campo novo de MINOR só é seguro quando o leitor foi atualizado; até
+  lá, o emissor usa `extensions`.
 
 ## Validação e erros
 
-`validate(doc)` devolve lista de erros tipados `{code, path, message}` e nunca levanta para entrada ruim.
+`validate(doc)` devolve lista de erros tipados `{code, path, message}` e **nunca levanta**, seja qual for a entrada. O documento é
+dado não confiável: só JSON simples (chaves string, sem NaN/Infinity), no máximo 256 KiB, profundidade 12, 200 itens por lista,
+strings até 8192 (texto de requisito até 4000), `extensions` até 16 KiB. Ids são tokens estritos (letras, dígitos, `.`, `_`, `-`;
+sem `/`, `\`, `:`, ponto final nem nomes reservados do Windows como `CON` e `NUL`); `sha256` e hora são casados por inteiro
+(sem quebra de linha no fim); `version` é um token de até 64 caracteres; `cloud_token_budget` vai de 0 a 10^9. Os ids de execução
+(`parent_run_id`, `source_artifact.run_id`) seguem a mesma regra: nada que pareça caminho.
 `DesignRequest.from_dict` levanta `DesignRequestError` com essa lista. Códigos: `BAD_TYPE`, `BAD_SCHEMA`,
 `INCOMPATIBLE_MAJOR`, `MISSING_FIELD`, `UNKNOWN_FIELD`, `BAD_ID`, `BAD_TIME`, `BAD_OPERATION`, `BAD_STRATEGY`,
 `BAD_AUTHORIZATION`, `AUTHORIZATION_NOT_APPLICABLE`, `BAD_PROVENANCE`, `BAD_REQUIREMENT`, `BAD_HASH`, `BAD_PURPOSE`,
-`MISSING_VERSION`, `BAD_PRECEDENCE`, `AMBIGUOUS_PRECEDENCE`, `BAD_VALIDATION`, `MISSING_PARENT`, `BAD_PARENT`,
-`IDEMPOTENCY_MISMATCH`.
+`BAD_MEDIA_TYPE`, `MISSING_VERSION`, `BAD_PRECEDENCE`, `AMBIGUOUS_PRECEDENCE`, `DUPLICATE_ID`, `BAD_VALIDATION`,
+`MISSING_PARENT`, `BAD_KEY`, `BAD_NUMBER`, `TOO_DEEP`, `TOO_LARGE`, `BAD_PAYLOAD`, `IDEMPOTENCY_MISMATCH`.
 
 ## Idempotência
 
-`idempotency_key` = sha256 do conteúdo canônico **sem** `request_id`, hora, conversa, proveniência e extensões. A mesma
-intenção enviada duas vezes (retentativa, Agent Bar reaberto) gera a mesma chave; o consumidor usa a chave para não criar
-duas execuções. Mudar um requisito, estilo, referência, política ou o pai do refinamento muda a chave.
+`idempotency_key` = sha256 do conteúdo canônico. **Fora da chave** (não são a intenção): `request_id`, hora, `conversation_id`,
+proveniência, `extensions` e a versão MINOR de `schema`. **Normalizações:** listas sem ordem significativa (requisitos,
+estilos, referências, materiais, móveis, `locked_element_ids`) são ordenadas por id; `1` e `1.0` são o mesmo número; a
+precedência de estilos **é** semântica e muda a chave. **Dentro da chave, de propósito:** `policy.authorization`, para que um run
+sem autorização externa nunca seja reaproveitado como se tivesse sido feito com ela. **Decisão de produto registrada:** a mesma
+intenção em duas conversas é um run só (`conversation_id` fora da chave); mudar isso é decisão do produto. A mesma intenção
+enviada duas vezes (retentativa, Agent Bar reaberto) gera a mesma chave; o consumidor usa a chave para não criar duas execuções.
 
 ## Contexto persistente e autorização
 
@@ -102,9 +115,10 @@ sequenceDiagram
 
 ## Testes e evidência
 
-`tests/test_design_request.py` (50 casos): válidos, cada campo obrigatório, 18 rejeições tipadas, compatibilidade de
-versão, idempotência, refinamento, autorização por pedido contra o roteador real e consistência entre o arquivo de schema e
-o validador.
+`tests/test_design_request.py` (109 casos, incluindo entradas hostis): válidos, cada campo obrigatório, rejeições tipadas, entradas hostis (precedência não hashável, chaves mistas, NaN, listas e
+textos enormes, aninhamento e ciclos, ids com caminho, quebra de linha no fim, nomes reservados), compatibilidade de versão,
+idempotência (ordem, números, MINOR, autorização), refinamento, autorização por pedido contra o roteador real e consistência
+entre o JSON Schema e o validador.
 
 ## Rollback
 
@@ -115,6 +129,7 @@ Reverter o commit. Nenhum dado migra; o módulo não é importado por código ex
 - A existência dos ids (estilo, material, móvel, ativo) **não** é checada aqui; quem resolve entidades (produto,
   design-library, evidence) valida a existência e a versão. Um id sintaticamente válido pode não existir.
 - Não há validação de tipo real do arquivo de referência nem de tamanho: isso é do módulo de anexos do produto (SPEC R-CF-2).
-- O arquivo JSON Schema descreve a estrutura; as regras entre campos (autorização × estratégia, pai do refinamento,
-  precedência única, chave de idempotência) estão no validador Python.
+- O arquivo JSON Schema descreve a estrutura e a proibição de campo extra; as regras entre campos (autorização × estratégia,
+  pai do refinamento, precedência e ids únicos, chave de idempotência, limites de tamanho e profundidade, nomes reservados do
+  Windows) estão no validador Python.
 - O contrato de persistência do contexto do projeto ainda não existe como esquema; está proposto na SPEC do produto.
