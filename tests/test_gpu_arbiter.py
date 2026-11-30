@@ -51,7 +51,7 @@ def world(tmp_path):
     alive = {"pids": {111, 222, 333}}
     events = []
     arb = GpuArbiter(tmp_path / "gpu.sqlite", src, clock_ns=clock, lease_s=30, alive=lambda pid: pid in alive["pids"],
-                     on_event=lambda name, data: events.append((name, data)))
+                     on_event=lambda name, data: events.append((name, data)), monitor_required=False)
     return arb, src, clock, alive, events, tmp_path
 
 
@@ -153,8 +153,16 @@ def test_telemetry_failures_close_the_gate(world):
     r = grant(arb)
     assert not r.granted and "stale" in r.detail
     src.stale_by_s, src.uuid = 0.0, "GPU-OTHER"
-    arb2 = GpuArbiter(world[5] / "other.sqlite", src, clock_ns=clock, policy=type(arb._policy)(expected_uuid=FAKE_UUID))
+    arb2 = GpuArbiter(world[5] / "other.sqlite", src, clock_ns=clock, policy=type(arb._policy)(expected_uuid=FAKE_UUID),
+                      monitor_required=False)
     assert not arb2.request("a", "x", 1000.0, 111, peak_proven=True).granted
+
+
+def beat(arb, clock, seconds, every=2.0):
+    """What the monitor does: one tick every 2 s for ``seconds`` seconds."""
+    for _ in range(int(seconds / every)):
+        arb.tick()
+        clock.advance(every)
 
 
 def test_heat_blocks_and_the_latch_survives_a_restart(world):
@@ -162,14 +170,78 @@ def test_heat_blocks_and_the_latch_survives_a_restart(world):
     src.temp = 79.0
     assert grant(arb).reasons == (REASON_THERMAL,)
     src.temp = 70.0
-    clock.advance(10)
-    fresh = GpuArbiter(tmp / "gpu.sqlite", src, clock_ns=clock, alive=lambda p: p in alive["pids"])   # a restarted process
+    fresh = GpuArbiter(tmp / "gpu.sqlite", src, clock_ns=clock, alive=lambda p: p in alive["pids"], monitor_required=False)
+    beat(fresh, clock, 60)                                              # a restarted process; 60 s of the 120 s cool-down
     r = fresh.request("a", "x", 4000.0, 111, peak_proven=True)
     assert not r.granted and r.reasons == (REASON_THERMAL,)
-    clock.advance(60)                                                   # 60 s of the 120 s cool-down: still closed
-    assert fresh.request("a", "x", 4000.0, 111, peak_proven=True).reasons == (REASON_THERMAL,)
-    clock.advance(61)                                                   # 121 s after the first cool reading: reopens
+    beat(fresh, clock, 62)                                              # 122 s of continuous beats: reopens
     assert fresh.request("a", "x", 4000.0, 111, peak_proven=True).granted
+
+
+def test_requests_alone_never_count_as_a_continuous_cool_down(world):
+    arb, src, clock, *_ = world
+    src.temp = 79.0
+    assert not grant(arb).granted
+    src.temp = 70.0
+    for _ in range(4):                                                  # a request every 60 s, no monitor beats between
+        clock.advance(60)
+        assert grant(arb).reasons == (REASON_THERMAL,)
+
+
+def test_a_missing_monitor_closes_the_gate(tmp_path):
+    clock = Clock()
+    arb = GpuArbiter(tmp_path / "m.sqlite", Source(clock), clock_ns=clock, alive=lambda p: True)       # monitor required
+    r = arb.request("a", "x", 1000.0, 111, peak_proven=True)
+    assert not r.granted and r.reasons == (REASON_TELEMETRY,) and "monitor" in r.detail
+    arb.tick()
+    assert arb.request("a", "x", 1000.0, 111, peak_proven=True).granted
+
+
+def test_a_monitor_that_goes_quiet_closes_the_gate_again(tmp_path):
+    clock = Clock()
+    arb = GpuArbiter(tmp_path / "m.sqlite", Source(clock), clock_ns=clock, alive=lambda p: True)
+    arb.tick()
+    clock.advance(9)
+    first = arb.request("a", "x", 1000.0, 111, peak_proven=True)
+    assert first.granted
+    arb.release(first.lease)
+    clock.advance(2)                                                    # 11 s since the last beat
+    assert arb.request("a", "x", 1000.0, 111, peak_proven=True).reasons == (REASON_TELEMETRY,)
+    arb.tick()
+    assert arb.request("a", "x", 1000.0, 111, peak_proven=True).granted
+
+
+def test_a_clock_that_went_backwards_is_not_a_fresh_monitor(tmp_path):
+    clock = Clock()
+    arb = GpuArbiter(tmp_path / "m.sqlite", Source(clock), clock_ns=clock, alive=lambda p: True)
+    arb.tick()
+    clock.ns -= 500 * NS_PER_S                                          # a reboot restarted the monotonic clock
+    assert not arb.request("a", "x", 1000.0, 111, peak_proven=True).granted
+
+
+def test_a_slow_read_is_judged_by_its_start_not_its_end(tmp_path):
+    clock = Clock()
+
+    class Hanging(Source):
+        def read(self, now_ns):
+            s = super().read(now_ns)
+            clock.advance(10)                                           # the driver call hangs for 10 s
+            return s
+
+    arb = GpuArbiter(tmp_path / "s.sqlite", Hanging(clock), clock_ns=clock, alive=lambda p: True, monitor_required=False)
+    r = arb.request("a", "x", 1000.0, 111, peak_proven=True)
+    assert not r.granted and r.reasons == (REASON_TELEMETRY,) and "stale" in r.detail
+
+
+def test_tick_reports_a_thermal_state_change_once(world):
+    arb, src, clock, alive, events, _ = world
+    arb.tick()
+    arb.tick()
+    src.temp = 79.0
+    arb.tick()
+    arb.tick()
+    states = [data["state"] for name, data in events if name == "GPU_THERMAL_STATE"]
+    assert states == ["NORMAL", "NO_INCREASE"]
 
 
 def test_oom_cools_off_and_doubles_without_a_retry_storm(world):
@@ -265,7 +337,7 @@ def test_status_carries_what_the_ui_shows(world):
 
 def test_an_observer_that_raises_cannot_break_admission(tmp_path):
     clock = Clock()
-    arb = GpuArbiter(tmp_path / "g.sqlite", Source(clock), clock_ns=clock, alive=lambda p: True,
+    arb = GpuArbiter(tmp_path / "g.sqlite", Source(clock), clock_ns=clock, alive=lambda p: True, monitor_required=False,
                      on_event=lambda *_: (_ for _ in ()).throw(RuntimeError("observer bug")))
     assert arb.request("a", "x", 1000.0, 111, peak_proven=True).granted
 

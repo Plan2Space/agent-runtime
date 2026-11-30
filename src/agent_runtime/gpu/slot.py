@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -36,7 +37,10 @@ class SlotHandle:
         self._lease = lease
         self._lost = threading.Event()
         self._guard = threading.Lock()
+        self._last_ok = time.monotonic()
         self.released: Released | None = None
+        self.release_error: Exception | None = None
+        self.heartbeat_errors = 0
 
     @property
     def lease(self) -> Lease:
@@ -48,13 +52,24 @@ class SlotHandle:
         return self._lost.is_set()
 
     def _beat(self) -> bool:
+        """One heartbeat. ``False`` means the lease is lost and the thread should stop. A failure to reach the arbiter
+        (a locked database, say) is NOT silent: it is counted, and once the lease could have lapsed the work is told
+        it is lost."""
         current = self.lease
-        renewed = self._arbiter.heartbeat(current)
+        try:
+            renewed = self._arbiter.heartbeat(current)
+        except Exception:
+            self.heartbeat_errors += 1
+            if time.monotonic() - self._last_ok > self._arbiter.lease_seconds:
+                self._lost.set()
+                return False
+            return True
         if renewed is None:
             self._lost.set()
             return False
         with self._guard:
             self._lease = renewed
+            self._last_ok = time.monotonic()
         return True
 
     def advice(self) -> Advice:
@@ -69,8 +84,8 @@ class SlotHandle:
 @contextmanager
 def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *, pid: int | None = None,
              peak_proven: bool = False, isolated_benchmark: bool = False, heartbeat_s: float = 10.0) -> Iterator[SlotHandle]:
-    if heartbeat_s <= 0:
-        raise ValueError("heartbeat_s must be positive")
+    if heartbeat_s <= 0 or heartbeat_s * 3 > arbiter.lease_seconds * (1 + 1e-9):
+        raise ValueError("heartbeat_s must be positive and at most a third of the lease")
     admission = arbiter.request(owner, workload, vram_mib, pid or os.getpid(), peak_proven=peak_proven,
                                 isolated_benchmark=isolated_benchmark)
     if not admission.granted:
@@ -87,7 +102,15 @@ def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *,
     thread.start()
     try:
         yield handle
-    finally:
+    except BaseException:
+        stop.set()
+        thread.join(timeout=heartbeat_s + 5)
+        try:
+            handle.released = arbiter.release(handle.lease)
+        except Exception as exc:        # never let the release hide the error of the work itself
+            handle.release_error = exc
+        raise
+    else:
         stop.set()
         thread.join(timeout=heartbeat_s + 5)
         handle.released = arbiter.release(handle.lease)

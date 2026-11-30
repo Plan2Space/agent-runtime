@@ -1,6 +1,7 @@
 """gpu_slot: the heartbeat keeps the lease, a refusal never starts the work, release always happens."""
 
 import os
+import sqlite3
 import threading
 import time
 
@@ -26,7 +27,7 @@ class WallSource:
 @pytest.fixture
 def arb(tmp_path):
     src = WallSource()
-    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6), src
+    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False), src
 
 
 def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):
@@ -48,7 +49,7 @@ def test_a_refusal_raises_and_the_body_never_runs(arb):
     a.set_profile(Profile.GAMING)
     ran = []
     with pytest.raises(GpuRefused) as err:
-        with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True):
+        with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1):
             ran.append(1)
     assert not ran and err.value.reasons == (REASON_WAIT,)
 
@@ -57,7 +58,7 @@ def test_a_second_holder_is_refused_while_the_first_works(arb):
     a, _ = arb
     with gpu_slot(a, "one", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1):
         with pytest.raises(GpuRefused) as err:
-            with gpu_slot(a, "two", "deepseek", 4000.0, peak_proven=True):
+            with gpu_slot(a, "two", "deepseek", 4000.0, peak_proven=True, heartbeat_s=0.1):
                 pass
     assert err.value.retry_after_s is not None
 
@@ -72,10 +73,59 @@ def test_the_slot_is_released_when_the_work_raises(arb):
 
 def test_a_lost_lease_is_visible_to_the_work(arb):
     a, _ = arb
-    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=5.0) as slot:   # beats too rarely to keep it
-        time.sleep(0.8)                                     # lease_s is 0.6: expired, holder (this process) alive
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.2) as slot:
+        a.heartbeat = lambda lease: None                    # the arbiter no longer recognises this lease
+        assert wait_for(lambda: slot.lost)
         assert not slot.still_valid()
-        assert slot.advice().request_stop
+
+
+def test_a_heartbeat_that_cannot_reach_the_arbiter_is_not_silent(arb):
+    a, _ = arb
+
+    def locked(_lease):
+        raise sqlite3.OperationalError("database is locked")
+
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        a.heartbeat = locked
+        assert wait_for(lambda: slot.heartbeat_errors >= 2)
+        assert not slot.lost                                # inside the lease: still hopeful, but counted
+        assert wait_for(lambda: slot.lost, seconds=3.0)     # past the lease: told to stop
+        assert not slot.still_valid()
+
+
+def test_the_renewed_lease_is_the_one_the_work_holds(arb):
+    a, _ = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        first = slot.lease.expires_ns
+        assert wait_for(lambda: slot.lease.expires_ns > first)
+
+
+def test_a_release_that_fails_never_hides_the_error_of_the_work(arb):
+    a, _ = arb
+
+    def broken(_lease):
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(RuntimeError, match="model crashed"):
+        with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+            a.release = broken
+            raise RuntimeError("model crashed")
+    assert isinstance(slot.release_error, sqlite3.OperationalError)
+
+
+def test_a_heartbeat_slower_than_a_third_of_the_lease_is_refused(arb):
+    with pytest.raises(ValueError):
+        with gpu_slot(arb[0], "me", "x", 1000.0, peak_proven=True, heartbeat_s=0.3):
+            pass
+
+
+def wait_for(predicate, seconds=3.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
 
 
 def test_advice_asks_to_stop_when_the_gpu_overheats(arb):

@@ -1,8 +1,12 @@
 """Is a process alive? Answered without ever signalling it.
 
-On Windows ``os.kill(pid, 0)`` does not probe: it ends the process. So the check there uses
-``OpenProcess`` with query-only rights and ``GetExitCodeProcess``. On POSIX, signal 0 is a pure probe.
-This module never terminates, suspends or modifies a process (GPU-R08: the arbiter never kills).
+On Windows ``os.kill`` does not probe (signal 0 is ``CTRL_C_EVENT`` there, and any other value calls
+``TerminateProcess``), so the check uses ``OpenProcess`` with query-only rights and ``GetExitCodeProcess``. On POSIX,
+signal 0 is a pure probe. This module never terminates, suspends or modifies a process (GPU-R08).
+
+The check fails to the safe side: only an explicit "no such process" answer means gone. Any other failure
+(out of memory, out of resources, a protected process) reads as alive, because a lease taken from a living holder
+is the dangerous mistake.
 """
 
 from __future__ import annotations
@@ -11,11 +15,13 @@ import os
 import sys
 
 _STILL_ACTIVE = 259
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000     # query only: no terminate, no suspend, no read of memory
+_ERROR_INVALID_PARAMETER = 87                    # what OpenProcess returns for a pid that does not exist
+_MAX_PID = 2**32 - 1
 
 
 def pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if pid <= 0 or pid > _MAX_PID:
         return False
     if sys.platform == "win32":
         return _alive_windows(pid)
@@ -39,8 +45,8 @@ def _alive_windows(pid: int) -> bool:
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        # access denied means the process exists but is protected; "not found" means it is gone
-        return ctypes.get_last_error() == 5
+        # only "invalid parameter" means the pid does not exist; every other failure is "cannot tell": alive
+        return ctypes.get_last_error() != _ERROR_INVALID_PARAMETER
     try:
         code = wintypes.DWORD()
         if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -48,3 +54,23 @@ def _alive_windows(pid: int) -> bool:
         return code.value == _STILL_ACTIVE
     finally:
         k32.CloseHandle(handle)
+
+
+def boot_epoch_s() -> int | None:
+    """When this machine booted, in wall-clock seconds, or ``None`` if it cannot be told. Two readings of the same
+    boot agree within a few seconds; a different boot differs by far more. Used to know that monotonic times written
+    before a reboot mean nothing now."""
+    import time
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetTickCount64.restype = ctypes.c_ulonglong
+            return int(time.time() - k32.GetTickCount64() / 1000.0)
+        with open("/proc/stat", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
