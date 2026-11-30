@@ -303,3 +303,17 @@ def test_two_incidents_two_hours_apart_are_not_one_repeated_incident(tmp_path):
         p.evaluate(make_sample(t, 70.0), t)
     later = t0 + 7_200 * NS_PER_S
     assert p.evaluate(make_sample(later, 83.0), later).state is ThermalState.BLOCKED
+
+
+def test_a_new_hold_restarts_the_recovery_count_even_over_an_old_one(tmp_path):
+    """Defensive: if a hold is written while another stands, only readings taken after the NEW one may count."""
+    r = Rig(tmp_path, hold_settle_s=0.0)
+    lease = r.grant().lease
+    r.arb.release(lease)                                # a hold begins now
+    first_since = r.arb.status()["hold"]["since_ns"]
+    r.clock.advance(100)
+    r.sql("INSERT INTO gpu_lease(gpu_uuid, owner, token, workload, vram_mib, used_at_grant_mib, pid, granted_ns, expires_ns) "
+          "VALUES(?,?,?,?,?,?,?,?,?)", FAKE_UUID, "c", 9, "llama", 1000.0, 4000.0, 333, r.clock.ns, r.clock.ns + 30 * NS_PER_S)
+    r.alive.discard(333)                                # that holder is gone
+    r.arb.reconcile()
+    assert r.arb.status()["hold"]["since_ns"] == r.clock.ns > first_since
