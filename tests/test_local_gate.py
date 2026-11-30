@@ -67,6 +67,20 @@ def test_env_drops_tokens_and_pins_temp(tmp_path, monkeypatch):
     assert {env[k] for k in ("TMP", "TEMP", "TMPDIR")} == {str(tmp_path)}
 
 
+def test_env_drops_the_interpreter_of_the_gate_itself(tmp_path, monkeypatch):
+    # PYTHONHOME of the 3.12 that runs the gate made the 3.11 steps import the 3.12 stdlib
+    for k in ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON"):
+        monkeypatch.setenv(k, "x")
+    env = lg.gate_env(tmp_path)
+    assert not {"PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON"} & set(env)
+    assert env["PYTHONUTF8"] == "1"
+
+
+def test_runtime_recipe_uses_the_locale_encoding_like_its_ci(tmp_path):
+    steps = lg.recipe("agent-runtime", lg.Ctx(tmp_path, tmp_path, "origin/main"))
+    assert all(s.env.get("PYTHONUTF8") == "0" for s in steps)
+
+
 def test_unknown_repo_is_refused(tmp_path):
     with pytest.raises(KeyError):
         lg.recipe("other", lg.Ctx(tmp_path, tmp_path, "origin/main"))
