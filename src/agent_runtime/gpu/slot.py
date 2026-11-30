@@ -1,0 +1,93 @@
+"""A held GPU slot for the work that runs in this process (GPU-R01, GPU-R08).
+
+``with gpu_slot(...)`` asks the arbiter, keeps the lease alive with a heartbeat, and always releases it.
+A refusal raises ``GpuRefused``: the caller keeps the job WAITING in its own queue. Nothing here retries,
+escalates to another provider, or ends a process. If the lease is lost or the arbiter asks to stop, the
+handle says so and the work stops at its own next safe point.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from .arbiter import Admission, Advice, GpuArbiter, Lease, Released
+
+
+class GpuRefused(Exception):
+    def __init__(self, admission: Admission):
+        super().__init__(f"{', '.join(admission.reasons)}: {admission.detail}")
+        self.admission = admission
+
+    @property
+    def reasons(self) -> tuple[str, ...]:
+        return self.admission.reasons
+
+    @property
+    def retry_after_s(self) -> float | None:
+        return self.admission.retry_after_s
+
+
+class SlotHandle:
+    def __init__(self, arbiter: GpuArbiter, lease: Lease):
+        self._arbiter = arbiter
+        self._lease = lease
+        self._lost = threading.Event()
+        self._guard = threading.Lock()
+        self.released: Released | None = None
+
+    @property
+    def lease(self) -> Lease:
+        with self._guard:
+            return self._lease
+
+    @property
+    def lost(self) -> bool:
+        return self._lost.is_set()
+
+    def _beat(self) -> bool:
+        current = self.lease
+        renewed = self._arbiter.heartbeat(current)
+        if renewed is None:
+            self._lost.set()
+            return False
+        with self._guard:
+            self._lease = renewed
+        return True
+
+    def advice(self) -> Advice:
+        """Poll between safe points. ``request_stop`` means: finish or cancel at the next safe point and leave."""
+        return self._arbiter.advise(self.lease)
+
+    def still_valid(self) -> bool:
+        """Fencing check just before an irreversible step (loading a model, opening a render)."""
+        return not self.lost and self._arbiter.validate(self.lease)
+
+
+@contextmanager
+def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *, pid: int | None = None,
+             peak_proven: bool = False, isolated_benchmark: bool = False, heartbeat_s: float = 10.0) -> Iterator[SlotHandle]:
+    if heartbeat_s <= 0:
+        raise ValueError("heartbeat_s must be positive")
+    admission = arbiter.request(owner, workload, vram_mib, pid or os.getpid(), peak_proven=peak_proven,
+                                isolated_benchmark=isolated_benchmark)
+    if not admission.granted:
+        raise GpuRefused(admission)
+    handle = SlotHandle(arbiter, admission.lease)
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(heartbeat_s):
+            if not handle._beat():
+                return
+
+    thread = threading.Thread(target=beat, name=f"gpu-heartbeat-{workload}", daemon=True)
+    thread.start()
+    try:
+        yield handle
+    finally:
+        stop.set()
+        thread.join(timeout=heartbeat_s + 5)
+        handle.released = arbiter.release(handle.lease)

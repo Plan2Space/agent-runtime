@@ -83,6 +83,23 @@ class ThermalPolicy:
         self._in_block = False
         self._latched = False
 
+    def export_state(self, now_ns: int) -> dict:
+        """The latches, so another process or a restart picks up where this one stopped."""
+        return {"restricted": self._restricted, "cool_since_ns": self._cool_since_ns, "block_episodes": self._block_episodes,
+                "in_block": self._in_block, "latched": self._latched, "saved_ns": now_ns}
+
+    def import_state(self, state: dict | None, now_ns: int) -> None:
+        """Restore latches. A saved clock ahead of now means a reboot (monotonic time restarted): keep the
+        restriction but restart the cool count, never assume it was already cool."""
+        if not state:
+            return
+        self._restricted = bool(state.get("restricted", False))
+        self._block_episodes = int(state.get("block_episodes", 0))
+        self._in_block = bool(state.get("in_block", False))
+        self._latched = bool(state.get("latched", False))
+        cool, saved = state.get("cool_since_ns"), int(state.get("saved_ns", 0))
+        self._cool_since_ns = cool if (cool is not None and saved <= now_ns and cool <= now_ns) else None
+
     def evaluate(self, sample: GpuSample | None, now_ns: int) -> Decision:
         problem = self._telemetry_problem(sample, now_ns)
         if problem is not None:
