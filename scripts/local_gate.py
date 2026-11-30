@@ -1,0 +1,57 @@
+"""Run the local CI gate on one PR.
+
+    python scripts/local_gate.py --root E:/Claude --repo Plan2Space/evidence --pr 54 [--publish]
+
+Writes report.json, report.md, diff.patch and logs under <root>/data/runs/p2s-local-gate/<repo>/<sha>-<time>/.
+Exit code: 0 PASS, 1 FAIL, 2 INCOMPLETE (missing tool, tree changed), 3 --publish asked and the status was not published.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from agent_runtime import local_gate as lg  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", type=Path, required=True, help="workspace with apps/, worktrees/ and data/")
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--pr", required=True, type=int)
+    ap.add_argument("--tools", type=Path, help="folder with gitleaks and ruby (default: data/runs/p2s-local-gate/tools)")
+    ap.add_argument("--model", default=lg.MODEL)
+    ap.add_argument("--publish", action="store_true", help=f"post the commit status {lg.CONTEXT}")
+    a = ap.parse_args()
+    tmp = a.root / "data" / "runs" / "p2s-local-gate" / "t"
+    tmp.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp))
+    tempfile.tempdir = str(tmp)
+    pr = lg.fetch_pr(a.repo, a.pr)
+    if pr["state"] != "OPEN":
+        print(f"PR is {pr['state']}: nothing to gate")
+        return 2
+    rep = lg.run_gate(pr, a.root, a.tools, token=lambda: lg.gh(["auth", "token"]).stdout.strip())
+    diff = (Path(rep["dir"]) / "diff.patch").read_text(encoding="utf-8")
+    ai = lg.review_with_local_model(rep, diff, a.model)
+    rep["status"] = lg.commit_status(rep, ai)
+    rep["publish"] = {"published": False, "error": "not requested"}
+    if a.publish:
+        # the status is bound to the tested sha: a push meanwhile leaves the new HEAD without one
+        rep["publish"] = lg.publish(a.repo, pr["sha"], rep["status"])
+    lg.write_reports(rep, ai)
+    print(json.dumps({"verdict": rep["verdict"], "sha": rep["sha"], "status": rep["status"], "publish": rep["publish"],
+                      "ai": ai["status"], "dir": rep["dir"]}, ensure_ascii=False))
+    if a.publish and not rep["publish"]["published"]:
+        return 3
+    return {"PASS": 0, "FAIL": 1}.get(rep["verdict"], 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
