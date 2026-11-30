@@ -31,10 +31,13 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
+from .local_gate import CONTEXT as LOCAL_GATE_CONTEXT
 from .approval import (ApprovalError, ApprovalRecord, classify_risk, from_github_review, merge_decision,
                        payload_contains_approval_grammar)
 
 GREEN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+# private repos: GitHub Actions does not run there, so the local gate status is REQUIRED (on top of any check-run present)
+LOCAL_GATE_REPOS = frozenset({"plan2space/engineering-specs", "plan2space/evidence", "plan2space/sketchup-mcp-next"})
 AUTO_MERGE_LEVELS = ("LOW", "MEDIUM")   # HIGH is never merged by the runtime
 
 
@@ -66,6 +69,7 @@ class PrSnapshot:
     comments: list[dict]
     url: str = ""
     author: str = ""
+    statuses: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,41 @@ def ci_state(checks: Iterable[Mapping[str, Any]]) -> str:
     if any((c.get("conclusion") or "") not in GREEN_CONCLUSIONS for c in checks):
         return "failure"
     return "success"
+
+
+def needs_local_gate(repo: str) -> bool:
+    return repo.lower() in LOCAL_GATE_REPOS
+
+
+def local_gate_reasons(s: PrSnapshot, publishers: Iterable[str]) -> list[str]:
+    """Why the newest ``p2s/local-gate`` status does not certify ``head_sha`` (empty = it does). Fail-closed. The
+    description (local model opinion) is never read."""
+    allowed = {p.strip().lower() for p in publishers if p.strip()}
+    if not allowed:
+        return [f"{LOCAL_GATE_CONTEXT}: no publisher login configured"]
+    mine = [x for x in s.statuses if x.get("context") == LOCAL_GATE_CONTEXT
+            and str(x.get("url") or "").endswith(f"/statuses/{s.head_sha}")]
+    if not mine:
+        return [f"{LOCAL_GATE_CONTEXT}: no status at HEAD {s.head_sha}"]
+    last = max(mine, key=lambda x: x.get("id") or 0)
+    login = str((last.get("creator") or {}).get("login") or "")
+    out = []
+    if login.lower() not in allowed:
+        out.append(f"{LOCAL_GATE_CONTEXT}: newest status published by {login or 'unknown'}, not a configured publisher")
+    if last.get("state") != "success":
+        out.append(f"{LOCAL_GATE_CONTEXT}: newest status is {last.get('state')}")
+    return out
+
+
+def gate_ci(s: PrSnapshot, publishers: Iterable[str]) -> tuple[str, list[str]]:
+    """check-runs for every repo; the private ones ALSO need the local gate. A red check-run still blocks them."""
+    ci = ci_state(s.checks)
+    if not needs_local_gate(s.repo):
+        return ci, []
+    why = local_gate_reasons(s, publishers)
+    if why:
+        return ("failure" if ci in ("success", "missing") else ci), why
+    return ("success" if ci == "missing" else ci), []
 
 
 def evidence_reasons(s: PrSnapshot, base: str) -> list[str]:
@@ -161,8 +200,9 @@ def review_approvals(s: PrSnapshot, pr: str, risk: str, allowed: frozenset[str])
 
 def run_gate(gh: GitHubPort, store, repo: str, number: int, *,
              approvers: Mapping[str, Iterable[str]] | None = None, execute: bool = False, base: str = "main",
-             clock: Callable[[], float] = time.time) -> GateResult:
+             local_gate_publishers: Iterable[str] = (), clock: Callable[[], float] = time.time) -> GateResult:
     levels = normalize_approvers(approvers)
+    publishers = tuple(local_gate_publishers)
     pr = f"{repo}#{number}"
     s = gh.snapshot(repo, number)
     if s.state != "open":
@@ -171,14 +211,14 @@ def run_gate(gh: GitHubPort, store, repo: str, number: int, *,
         _record(store, res, s, clock, risk_reasons=[], levels=levels)
         return res
     risk, risk_reasons = classify_risk(s.files, s.labels, file_changes=s.file_changes, repo=repo)
-    ci = ci_state(s.checks)
+    ci, why = gate_ci(s, publishers)
     ev = evidence_reasons(s, base)
     notes: list[str] = []
     approvals: list[ApprovalRecord] = []
     if risk == "MEDIUM":
         approvals, notes = review_approvals(s, pr, risk, levels.get("MEDIUM", frozenset()))
     d = merge_decision(pr=pr, head_sha=s.head_sha, risk=risk, ci_state=ci, evidence_valid=not ev, approvals=approvals)
-    reasons = list(d.reasons) + ev + notes
+    reasons = list(d.reasons) + ev + why + notes
     if risk == "HIGH":
         res = GateResult(GateStatus.HIGH_HUMAN_ONLY if ci == "success" and not ev else GateStatus.NOT_ELIGIBLE, pr,
                          s.head_sha, risk, ci,
@@ -196,6 +236,9 @@ def run_gate(gh: GitHubPort, store, repo: str, number: int, *,
         if again.head_sha != s.head_sha:
             res = GateResult(GateStatus.HEAD_CHANGED, pr, s.head_sha, risk, ci,
                              reasons + [f"HEAD moved to {again.head_sha} after the decision"], dry_run=False)
+        elif needs_local_gate(again.repo) and gate_ci(again, publishers)[0] != "success":
+            res = GateResult(GateStatus.NOT_ELIGIBLE, pr, s.head_sha, risk, ci,
+                             reasons + gate_ci(again, publishers)[1] + ["CI changed after the decision"], dry_run=False)
         else:
             out = gh.merge(repo, number, s.head_sha)
             if out.ok:
@@ -278,6 +321,8 @@ class GhCli:
             raise GhCliError("100+ changed files: not paginated here, refusing to classify a partial change set")
         head = p["head"]["sha"]
         runs = self._api(f"repos/{repo}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
+        statuses = (self._api(f"repos/{repo}/commits/{head}/statuses?per_page=100")      # newest first
+                    if needs_local_gate(repo) else [])
         reviews = self._api(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
         comments = self._api(f"repos/{repo}/issues/{number}/comments?per_page=100")
         state = "merged" if p.get("merged") else p["state"]
@@ -289,7 +334,7 @@ class GhCli:
                                           "previous_filename": f.get("previous_filename")} for f in files},
             labels=[lb["name"] for lb in p.get("labels", [])],
             checks=[{"name": c["name"], "status": c["status"], "conclusion": c.get("conclusion")} for c in runs],
-            reviews=reviews, comments=comments, url=p.get("html_url", ""),
+            reviews=reviews, comments=comments, statuses=statuses, url=p.get("html_url", ""),
             author=str((p.get("user") or {}).get("login", "")))
 
     def merge(self, repo: str, number: int, head_sha: str) -> MergeOutcome:

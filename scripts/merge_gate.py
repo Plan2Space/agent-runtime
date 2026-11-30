@@ -28,6 +28,8 @@ def main() -> int:
     ap.add_argument("--store", required=True, type=Path)
     ap.add_argument("--approver", action="append", default=[], metavar="LEVEL=LOGIN",
                     help="login whose APPROVED review lets the runtime merge that level (repeatable); HIGH is ignored")
+    ap.add_argument("--local-gate-publisher", action="append", default=[], metavar="LOGIN",
+                    help="login whose p2s/local-gate status counts on the private repos (repeatable); none = they block")
     ap.add_argument("--base", default="main")
     ap.add_argument("--execute", action="store_true", help="really merge LOW / approved MEDIUM. Default: dry-run")
     ap.add_argument("--log", type=Path)
@@ -38,7 +40,8 @@ def main() -> int:
         if not sep or not login.strip():
             ap.error(f"--approver must be LEVEL=LOGIN, got {item!r}")
         approvers.setdefault(level.strip().upper(), []).append(login.strip())
-    res = run_gate(GhCli(), EventStore(a.store), a.repo, a.pr, approvers=approvers, execute=a.execute, base=a.base)
+    res = run_gate(GhCli(), EventStore(a.store), a.repo, a.pr, approvers=approvers, execute=a.execute, base=a.base,
+                   local_gate_publishers=a.local_gate_publisher)
     line = {"at": datetime.now(timezone.utc).isoformat(), "execute": a.execute, **result_dict(res)}
     out = json.dumps(line, ensure_ascii=False)
     print(out)
