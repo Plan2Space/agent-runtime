@@ -2,26 +2,33 @@
 
 This module decides nothing about processes. It answers one question: "may NEW heavy GPU work start
 now, and should the work already running be asked to back off?" It is not wired to any executor in
-this change; the arbiter (GS-04) will consume it.
+this change; the arbiter (GS-04) consumes it.
 
 Contract:
 - ``evaluate(sample, now_ns)`` is the only entry point that moves state. The clock is an argument, so a
   replay of 74/75/78/82 degrees needs no GPU and no sleeping.
-- Fail-closed: a missing, stale, invalid or wrong-identity sample blocks new heavy work.
-- Latching: once the temperature reaches the hold threshold, admission stays closed until the
-  temperature has been at or below ``resume_at_c`` for ``resume_hold_s`` seconds of CONTINUOUS valid,
-  fresh samples. A gap in telemetry restarts that count.
-- Repeated blocking incidents need an explicit ``reset()``: no loop of automatic restarts.
-- The thresholds are conservative defaults, not manufacturer limits, and they are not a promise that
-  software prevents hardware failure.
+- Fail-closed: a missing, stale, invalid, non-finite, implausible or wrong-identity sample blocks new heavy
+  work. The quality label is not trusted: the temperature itself is checked here.
+- Latching: once the temperature reaches the hold threshold, admission stays closed until the temperature
+  has been at or below ``resume_at_c`` for ``resume_hold_s`` seconds of CONTINUOUS valid samples. "Continuous"
+  means no gap longer than ``stale_after_s`` between two cool samples; a gap restarts the count.
+- Losing the sensor never withdraws a request that was already standing: if the last good reading asked to
+  reduce or stop, the next decisions keep asking until a good reading says otherwise.
+- The stop request has hysteresis (on at ``block_c``, off below ``block_c - block_hysteresis_c``), and a brief
+  dip or a lost sample inside one incident does not count as a second incident.
+- Repeated blocking incidents (``latch_after_blocks`` within ``latch_window_s``) need an explicit ``reset()``.
+  ``reset()`` clears the incident count only: the 120 s cool-down still has to be served afterwards.
+- The thresholds are conservative defaults, not manufacturer limits, and not a promise that software prevents
+  hardware failure.
 """
 
 from __future__ import annotations
 
 import enum
+import math
 from dataclasses import dataclass, field
 
-from .telemetry import NS_PER_S, GpuSample, Quality
+from .telemetry import NS_PER_S, TEMP_MAX_C, TEMP_MIN_C, GpuSample, Quality
 
 REASON_TELEMETRY = "GPU_TELEMETRY_UNAVAILABLE"
 REASON_THERMAL = "GPU_THERMAL_HOLD"
@@ -42,16 +49,24 @@ class ThermalConfig:
     alert_c: float = 75.0
     no_increase_c: float = 78.0
     block_c: float = 82.0
+    block_hysteresis_c: float = 2.0
     resume_at_c: float = 70.0
     resume_hold_s: float = 120.0
     stale_after_s: float = 6.0
     latch_after_blocks: int = 2
+    latch_window_s: float = 3600.0
 
     def __post_init__(self) -> None:
+        numbers = (self.alert_c, self.no_increase_c, self.block_c, self.block_hysteresis_c, self.resume_at_c,
+                   self.resume_hold_s, self.stale_after_s, self.latch_window_s)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in numbers):
+            raise ValueError("every threshold and duration must be a finite number")
         if not (self.resume_at_c < self.alert_c < self.no_increase_c < self.block_c):
             raise ValueError("thresholds must satisfy resume_at < alert < no_increase < block")
-        if self.resume_hold_s <= 0 or self.stale_after_s <= 0 or self.latch_after_blocks < 1:
-            raise ValueError("resume_hold_s, stale_after_s and latch_after_blocks must be positive")
+        if not (0 < self.block_hysteresis_c < self.block_c - self.no_increase_c):
+            raise ValueError("block_hysteresis_c must be positive and smaller than block_c - no_increase_c")
+        if self.resume_hold_s <= 0 or self.stale_after_s <= 0 or self.latch_window_s <= 0 or self.latch_after_blocks < 1:
+            raise ValueError("resume_hold_s, stale_after_s, latch_window_s and latch_after_blocks must be positive")
 
 
 @dataclass(frozen=True)
@@ -71,44 +86,82 @@ class ThermalPolicy:
     expected_uuid: str | None = None
     _restricted: bool = field(default=False, init=False)
     _cool_since_ns: int | None = field(default=None, init=False)
-    _block_episodes: int = field(default=0, init=False)
+    _last_cool_ns: int | None = field(default=None, init=False)
+    _block_times: list = field(default_factory=list, init=False)
     _in_block: bool = field(default=False, init=False)
     _latched: bool = field(default=False, init=False)
+    _last_reduce: bool = field(default=False, init=False)
+    _last_stop: bool = field(default=False, init=False)
 
     def reset(self) -> None:
-        """The owner's explicit acknowledgement after a repeated incident. Clears every latch."""
-        self._restricted = False
-        self._cool_since_ns = None
-        self._block_episodes = 0
-        self._in_block = False
+        """The owner's explicit acknowledgement after a repeated incident. Clears the incident count and the
+        latch, but NOT the cool-down: the GPU still has to be at or below ``resume_at_c`` for the full hold."""
         self._latched = False
+        self._block_times = []
+        self._in_block = False
+        self._restricted = True
+        self._cool_since_ns = None
+        self._last_cool_ns = None
+
+    def export_state(self, now_ns: int) -> dict:
+        """The latches, so another process or a restart picks up where this one stopped."""
+        return {"restricted": self._restricted, "cool_since_ns": self._cool_since_ns, "last_cool_ns": self._last_cool_ns,
+                "block_times": list(self._block_times), "in_block": self._in_block, "latched": self._latched,
+                "last_reduce": self._last_reduce, "last_stop": self._last_stop, "saved_ns": now_ns}
+
+    def import_state(self, state: dict | None, now_ns: int) -> None:
+        """Restore latches. A saved clock ahead of now means a reboot (monotonic time restarted): keep every
+        restriction and incident, but restart the cool count, never assume it was already cool."""
+        if not state:
+            return
+        saved = int(state.get("saved_ns", 0))
+        rebooted = saved > now_ns
+        self._restricted = bool(state.get("restricted", False))
+        self._in_block = bool(state.get("in_block", False))
+        self._latched = bool(state.get("latched", False))
+        self._last_reduce = bool(state.get("last_reduce", False))
+        self._last_stop = bool(state.get("last_stop", False))
+        self._block_times = [min(int(t), now_ns) for t in state.get("block_times", [])]
+        cool, last = state.get("cool_since_ns"), state.get("last_cool_ns")
+        ok = not rebooted and cool is not None and last is not None and cool <= now_ns and last <= now_ns
+        self._cool_since_ns = cool if ok else None
+        self._last_cool_ns = last if ok else None
 
     def evaluate(self, sample: GpuSample | None, now_ns: int) -> Decision:
         problem = self._telemetry_problem(sample, now_ns)
         if problem is not None:
             self._cool_since_ns = None          # a gap breaks "continuous"
-            self._in_block = False
-            return Decision(ThermalState.LATCHED if self._latched else ThermalState.TELEMETRY_BLOCKED,
-                            False, False, False, (REASON_TELEMETRY,) + ((REASON_THERMAL,) if self._latched else ()),
-                            problem)
-        temp = sample.temp_c  # type: ignore[union-attr]  # _telemetry_problem guarantees a sample with a temperature
+            self._last_cool_ns = None
+            # the incident, if any, goes on through the gap; a standing request to reduce or stop stands
+            return Decision(ThermalState.LATCHED if self._latched else ThermalState.TELEMETRY_BLOCKED, False,
+                            self._last_reduce, self._last_stop,
+                            (REASON_TELEMETRY,) + ((REASON_THERMAL,) if self._latched else ()), problem)
+        temp = sample.temp_c  # type: ignore[union-attr]  # _telemetry_problem guarantees a finite temperature
         cfg = self.config
-        if temp >= cfg.block_c:
+        blocking = temp >= cfg.block_c or (self._in_block and temp >= cfg.block_c - cfg.block_hysteresis_c)
+        if blocking:
             if not self._in_block:
                 self._in_block = True
-                self._block_episodes += 1
-                if self._block_episodes >= cfg.latch_after_blocks:
+                window = cfg.latch_window_s * NS_PER_S
+                self._block_times = [t for t in self._block_times if now_ns - t <= window] + [now_ns]
+                if len(self._block_times) >= cfg.latch_after_blocks:
                     self._latched = True
             self._restricted = True
             self._cool_since_ns = None
-            state = ThermalState.LATCHED if self._latched else ThermalState.BLOCKED
-            return Decision(state, False, True, True, (REASON_THERMAL,), f"{temp:.0f} C at or above {cfg.block_c:.0f} C")
+            self._last_cool_ns = None
+            self._last_reduce, self._last_stop = True, True
+            return Decision(ThermalState.LATCHED if self._latched else ThermalState.BLOCKED, False, True, True,
+                            (REASON_THERMAL,), f"{temp:.0f} C at or above {cfg.block_c:.0f} C")
         self._in_block = False
+        self._last_stop = False
         if temp >= cfg.no_increase_c:
             self._restricted = True
             self._cool_since_ns = None
+            self._last_cool_ns = None
+            self._last_reduce = True
             return Decision(ThermalState.LATCHED if self._latched else ThermalState.NO_INCREASE, False, True, False,
                             (REASON_THERMAL,), f"{temp:.0f} C at or above {cfg.no_increase_c:.0f} C")
+        self._last_reduce = False
         if self._restricted or self._latched:
             return self._cooling(temp, now_ns)
         if temp >= cfg.alert_c:
@@ -120,10 +173,13 @@ class ThermalPolicy:
         state = ThermalState.LATCHED if self._latched else ThermalState.RECOVERING
         if temp > cfg.resume_at_c:
             self._cool_since_ns = None
+            self._last_cool_ns = None
             return Decision(state, False, False, False, (REASON_THERMAL,),
                             f"{temp:.0f} C, waiting for {cfg.resume_at_c:.0f} C or less")
-        if self._cool_since_ns is None:
+        gap = self._last_cool_ns is None or (now_ns - self._last_cool_ns) / NS_PER_S > cfg.stale_after_s or now_ns < self._last_cool_ns
+        if self._cool_since_ns is None or gap:
             self._cool_since_ns = now_ns
+        self._last_cool_ns = now_ns
         held = (now_ns - self._cool_since_ns) / NS_PER_S
         if self._latched:
             return Decision(ThermalState.LATCHED, False, False, False, (REASON_THERMAL,),
@@ -131,6 +187,7 @@ class ThermalPolicy:
         if held >= cfg.resume_hold_s:
             self._restricted = False
             self._cool_since_ns = None
+            self._last_cool_ns = None
             return Decision(ThermalState.NORMAL, True, False, False, (), f"{temp:.0f} C after {held:.0f} s cool")
         return Decision(state, False, False, False, (REASON_THERMAL,),
                         f"{temp:.0f} C, cool for {held:.0f} of {cfg.resume_hold_s:.0f} s", cfg.resume_hold_s - held)
@@ -140,6 +197,8 @@ class ThermalPolicy:
             return "no sample"
         if sample.quality is Quality.INVALID or sample.temp_c is None:
             return "invalid sample: " + ("; ".join(sample.notes) or "no reason given")
+        if not math.isfinite(sample.temp_c) or not (TEMP_MIN_C < sample.temp_c < TEMP_MAX_C):
+            return f"implausible temperature: {sample.temp_c}"
         if self.expected_uuid is not None and sample.uuid != self.expected_uuid:
             return f"GPU identity mismatch: expected {self.expected_uuid}, got {sample.uuid}"
         age = sample.age_s(now_ns)

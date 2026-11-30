@@ -4,8 +4,10 @@ Contract:
 - A ``GpuSample`` is immutable and carries where it came from, when it was taken (monotonic clock),
   which physical GPU it describes (UUID, never the CUDA index) and how far it can be trusted.
 - A metric that could not be read is ``None``. It is never ``0`` and never an estimate.
-- ``quality`` is ``VALID`` only when identity, temperature and memory are present and plausible. Anything
-  else is ``PARTIAL`` (usable for display, not for admitting heavy work) or ``INVALID``.
+- ``quality`` is ``INVALID`` when identity, temperature or memory is missing or implausible. ``PARTIAL`` means
+  those three are good and only an optional metric (utilisation, power, power limit, fan) is missing: it IS
+  enough to admit work, because the decision rests on temperature and memory. ``VALID`` has them all.
+  The thermal policy re-checks the temperature itself and never trusts the label alone.
 - A source never raises from ``read``. A failure becomes an ``INVALID`` sample that says why.
 
 This module only models and validates samples. It reads nothing from the machine and writes nothing.

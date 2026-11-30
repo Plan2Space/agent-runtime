@@ -10,11 +10,11 @@ Hoje o runtime lê a GPU por `nvidia-smi` (`agents/resources.py`, `local_gate.py
 ## Decisão
 
 1. Pacote `agent_runtime.gpu` com três peças separadas: **modelo da amostra** (`telemetry.py`), **leitor NVML** (`nvml.py`) e **política térmica pura** (`policy.py`), mais uma fonte roteirizada para testes (`fake.py`).
-2. NVML por `ctypes` sobre `nvml.dll`, sem `pynvml`: o runtime tem `dependencies = []`. Só funções `nvmlInit*` e `nvmlDeviceGet*`; um teste varre o módulo e falha se aparecer qualquer chamada de escrita.
-3. A GPU é identificada por **UUID**. Sem UUID esperado, só se aceita um único dispositivo; com vários, a identidade é ambígua e a amostra é inválida.
-4. Métrica que não pôde ser lida é `None`, nunca zero. `quality` é `VALID`, `PARTIAL` (falta opcional) ou `INVALID` (falta identidade, temperatura ou VRAM, ou valor implausível).
+2. NVML por `ctypes` sobre `nvml.dll`, sem `pynvml`: o runtime tem `dependencies = []`. A DLL é carregada por **caminho absoluto**. O `_call` só aceita as 11 funções de uma allowlist de leitura (`nvmlInit_v2`, `nvmlDeviceGet*`); um teste percorre a árvore sintática do módulo e falha se qualquer string, atributo ou `getattr` nomear uma função fora dela.
+3. A GPU é identificada por **UUID** (o ADR e a doc não publicam o UUID do host: o repositório é público). Sem UUID esperado, só se aceita um único dispositivo; com vários, a identidade é ambígua e a amostra é inválida.
+4. Métrica que não pôde ser lida é `None`, nunca zero. `quality` é `VALID`, `PARTIAL` (só falta utilização, potência, limite ou ventoinha: **admite**, porque a decisão repousa em identidade, temperatura e memória) ou `INVALID` (falta identidade, temperatura ou VRAM, ou valor implausível). A política não confia no rótulo e confere a temperatura sozinha.
 5. `ThermalPolicy.evaluate(amostra, now_ns)` é função do tempo recebido por argumento: replay de 74/75/78/82 °C sem GPU e sem `sleep`. Falha fechada para amostra ausente, inválida, velha (> 6 s) ou de outra GPU.
-6. Limites iniciais da SPEC: alerta 75 °C, sem aumento 78 °C, bloqueio 82 °C, retomada com ≤ 70 °C por 120 s contínuos; falha de telemetria reinicia a contagem; dois bloqueios seguidos travam até `reset()` explícito.
+6. Limites iniciais da SPEC: alerta 75 °C, sem aumento 78 °C, bloqueio 82 °C, retomada com ≤ 70 °C por 120 s **contínuos** (nenhum buraco maior que 6 s entre amostras; falha de telemetria reinicia a contagem). Perder o sensor não retira um pedido de reduzir ou parar que já estava de pé. O pedido de parada tem histerese de 2 °C, e uma amostra perdida ou oscilação no mesmo incidente não conta como outro. Dois bloqueios em 1 h travam até `reset()` explícito, e o `reset()` não pula o resfriamento.
 7. **Nada nesta mudança está ligado a executor, fila, Ollama ou V-Ray.** O árbitro (GS-04) é quem vai consumir `Decision`.
 
 ## Alternativas descartadas

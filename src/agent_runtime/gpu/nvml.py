@@ -17,13 +17,23 @@ Contract:
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from typing import Protocol
 
 from .telemetry import GpuSample, Quality, grade, invalid_sample
 
 NVML_SUCCESS = 0
+NVML_ERROR_UNINITIALIZED = 1
 NVML_ERROR_NOT_SUPPORTED = 3
+
+# The ONLY NVML entry points this module may call. ``_call`` refuses anything else, so a write-type function
+# (``nvmlDeviceSet*``, ``Reset*``, ...) cannot be reached even by mistake; a test also scans this file's AST.
+ALLOWED_FUNCTIONS = frozenset({
+    "nvmlInit_v2", "nvmlDeviceGetCount_v2", "nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetUUID", "nvmlDeviceGetName",
+    "nvmlDeviceGetTemperature", "nvmlDeviceGetMemoryInfo", "nvmlDeviceGetUtilizationRates", "nvmlDeviceGetPowerUsage",
+    "nvmlDeviceGetPowerManagementLimit", "nvmlDeviceGetFanSpeed",
+})
 NVML_TEMPERATURE_GPU = 0
 _MIB = 1024 * 1024
 
@@ -67,25 +77,41 @@ class Backend(Protocol):
     def fan_pct(self, handle: object) -> float: ...
 
 
-def _library_name() -> str:
-    return "nvml.dll" if sys.platform == "win32" else "libnvidia-ml.so.1"
+def _library_path() -> str:
+    """An absolute path on Windows: a bare ``nvml.dll`` would be searched in the Python directory first."""
+    if sys.platform != "win32":
+        return "libnvidia-ml.so.1"
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    for candidate in (os.path.join(root, "System32", "nvml.dll"),
+                      r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"):
+        if os.path.isfile(candidate):
+            return candidate
+    raise NvmlUnavailable("nvml.dll not found in System32 or NVSMI")
 
 
 class NvmlLibrary:
-    def __init__(self, library_name: str | None = None):
-        name = library_name or _library_name()
-        try:
-            self._lib = ctypes.CDLL(name)
-        except OSError as exc:
-            raise NvmlUnavailable(f"cannot load {name}: {exc}") from exc
+    def __init__(self, library_name: str | None = None, *, lib: object | None = None):
+        """``lib`` lets a test supply a stand-in for the loaded DLL; production code never passes it."""
+        if lib is not None:
+            self._lib = lib
+        else:
+            name = library_name or _library_path()
+            try:
+                self._lib = ctypes.CDLL(name)
+            except OSError as exc:
+                raise NvmlUnavailable(f"cannot load {name}: {exc}") from exc
         self._ready = False
 
     def _call(self, function: str, *args) -> None:
+        if function not in ALLOWED_FUNCTIONS:
+            raise ValueError(f"NVML function {function!r} is not on the read-only allowlist")
         fn = getattr(self._lib, function, None)
         if fn is None:
             raise NvmlError(function, NVML_ERROR_NOT_SUPPORTED)
         code = fn(*args)
         if code != NVML_SUCCESS:
+            if code == NVML_ERROR_UNINITIALIZED:
+                self._ready = False          # the driver was reset under us: the next read starts the session again
             raise NvmlError(function, code)
 
     def init(self) -> None:
