@@ -83,10 +83,12 @@ def r(tmp_path):
 def test_a_reading_taken_before_the_job_ended_cannot_lift_its_hold(tmp_path):
     r = Rig(tmp_path, hold_settle_s=0.0)
     lease = r.grant().lease
+    r.clock.advance(2)
     r.src.used = 11000.0
     r.arb.release(lease)                                # the VRAM is still taken; the hold begins now
     r.clock.advance(1)
-    r.src.used, r.src.behind_s = 4000.0, 5.0            # a reading that looks low, but was taken 5 s ago, before the release
+    # a reading that looks low, taken 2 s ago: after the last one the policy saw, but BEFORE the release
+    r.src.used, r.src.behind_s = 4000.0, 2.0
     refused = r.grant(owner="b", pid=222, vram=1000.0)
     assert not refused.granted and refused.reasons == (REASON_MEMORY,)
     r.src.behind_s = 0.0
@@ -317,3 +319,79 @@ def test_a_new_hold_restarts_the_recovery_count_even_over_an_old_one(tmp_path):
     r.alive.discard(333)                                # that holder is gone
     r.arb.reconcile()
     assert r.arb.status()["hold"]["since_ns"] == r.clock.ns > first_since
+
+
+# ---- third review (95c) --------------------------------------------------------------------------------------
+
+def test_an_older_reading_cannot_withdraw_a_stop_request_made_by_a_newer_one(tmp_path):
+    r = Rig(tmp_path, hold_settle_s=0.0)
+    lease = r.grant().lease
+    r.clock.advance(4)
+    r.src.temp = 83.0
+    r.arb.tick()                                        # the newer reading: stop requested
+    r.clock.advance(1)
+    r.src.temp, r.src.behind_s = 70.0, 3.0              # an older, cool reading arrives late
+    advice = r.arb.advise(lease)
+    assert advice.request_stop and "out-of-order" in advice.detail
+    r.src.invalid, r.src.behind_s = True, 0.0           # and the sensor goes blind
+    assert r.arb.advise(lease).request_stop
+
+
+def test_a_queue_of_late_old_readings_cannot_lift_a_hold(tmp_path):
+    r = Rig(tmp_path, hold_settle_s=0.0)
+    lease = r.grant().lease
+    r.src.used = 11000.0
+    r.arb.release(lease)
+    r.clock.advance(25)
+    r.src.used, r.src.behind_s = 4000.0, 21.0           # taken after the hold began, but 21 s ago
+    r.arb.tick()
+    assert r.arb.status()["hold"] is not None
+
+
+def test_an_invalid_reading_in_the_middle_restarts_the_settle_count(r):
+    lease = r.grant().lease
+    r.arb.release(lease)
+    r.beat(10)
+    r.src.invalid = True
+    r.beat(4)
+    r.src.invalid = False
+    r.beat(12)                                          # 26 s since the release, but only 12 s since the invalid reading
+    assert not r.grant(owner="b", pid=222).granted
+    r.beat(10)
+    assert r.grant(owner="b", pid=222).granted
+
+
+@pytest.mark.parametrize("util", [float("nan"), float("inf"), -1.0, 101.0, 250.0])
+def test_a_utilisation_that_is_not_a_percentage_is_not_an_idle_gpu(tmp_path, util):
+    r = Rig(tmp_path, hold_settle_s=0.0)
+    r.src.util = util
+    result = r.grant()
+    assert not result.granted and "unknown or invalid" in result.detail
+    assert r.arb.routing_free_vram_mib() == 0
+
+
+@pytest.mark.parametrize("kwargs", [dict(alert_c=76.0), dict(no_increase_c=79.0), dict(block_c=83.0), dict(resume_at_c=71.0),
+                                    dict(resume_hold_s=60.0), dict(latch_after_blocks=6)])
+def test_the_thermal_limits_cannot_be_loosened(kwargs):
+    with pytest.raises(ValueError, match="at or below"):
+        ThermalConfig(**kwargs)
+    assert ThermalConfig(alert_c=74.0, resume_hold_s=180.0)
+
+
+def test_a_used_file_that_lost_only_its_thermal_record_and_ids_still_has_the_monitor_stamp(tmp_path):
+    r = Rig(tmp_path, hold_settle_s=0.0)
+    r.arb.tick()
+    r.sql("DELETE FROM gpu_state WHERE key IN ('thermal', 'gpu_uuid', 'last_state')")
+    r.sql("DELETE FROM gpu_fence")
+    r.src.temp = 77.0
+    result = r.grant(arb=r.make())
+    assert not result.granted and REASON_THERMAL in result.reasons
+
+
+def test_an_unreadable_boot_stamp_is_rewritten_not_fatal(tmp_path):
+    r = Rig(tmp_path, hold_settle_s=0.0)
+    r.arb.tick()
+    r.sql("UPDATE gpu_state SET value='garbage' WHERE key='lease_boot'")
+    assert r.grant(arb=r.make()).granted
+    lease = r.arb.status()["lease"]
+    assert lease is not None

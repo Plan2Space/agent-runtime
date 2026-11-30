@@ -68,6 +68,10 @@ class ThermalConfig:
             raise ValueError("block_hysteresis_c must be positive and smaller than block_c - no_increase_c")
         if self.resume_hold_s <= 0 or self.stale_after_s <= 0 or self.latch_window_s <= 0 or self.latch_after_blocks < 1:
             raise ValueError("resume_hold_s, stale_after_s, latch_window_s and latch_after_blocks must be positive")
+        if (self.alert_c > 75.0 or self.no_increase_c > 78.0 or self.block_c > 82.0 or self.resume_at_c > 70.0
+                or self.resume_hold_s < 120.0 or self.latch_after_blocks > 5):
+            raise ValueError("thresholds may only be set at or below 75/78/82/70 C, and the cool-down at 120 s or more "
+                             "(P2S-GPU-RESOURCE-SAFETY-001 GPU-R04, GPU-R05)")
         if self.stale_after_s > MAX_STALE_AFTER_S:
             raise ValueError(f"stale_after_s above {MAX_STALE_AFTER_S:.0f} s would admit work on a stale reading")
 
@@ -95,6 +99,7 @@ class ThermalPolicy:
     _latched: bool = field(default=False, init=False)
     _last_reduce: bool = field(default=False, init=False)
     _last_stop: bool = field(default=False, init=False)
+    _last_taken_ns: int | None = field(default=None, init=False)
 
     def reset(self) -> None:
         """The owner's explicit acknowledgement after a repeated incident. Clears the incident count and the
@@ -110,7 +115,8 @@ class ThermalPolicy:
         """The latches, so another process or a restart picks up where this one stopped."""
         return {"restricted": self._restricted, "cool_since_ns": self._cool_since_ns, "last_cool_ns": self._last_cool_ns,
                 "block_times": list(self._block_times), "in_block": self._in_block, "latched": self._latched,
-                "last_reduce": self._last_reduce, "last_stop": self._last_stop, "saved_ns": now_ns}
+                "last_reduce": self._last_reduce, "last_stop": self._last_stop, "last_taken_ns": self._last_taken_ns,
+                "saved_ns": now_ns}
 
     @staticmethod
     def valid_state(state: object) -> bool:
@@ -153,6 +159,8 @@ class ThermalPolicy:
         self._last_reduce = bool(state.get("last_reduce", False))
         self._last_stop = bool(state.get("last_stop", False))
         self._block_times = [min(int(t), now_ns) for t in state.get("block_times", [])]
+        taken = state.get("last_taken_ns")
+        self._last_taken_ns = taken if (isinstance(taken, int) and not isinstance(taken, bool) and not rebooted) else None
         cool, last = state.get("cool_since_ns"), state.get("last_cool_ns")
         ok = not rebooted and cool is not None and last is not None and cool <= now_ns and last <= now_ns
         self._cool_since_ns = cool if ok else None
@@ -168,6 +176,7 @@ class ThermalPolicy:
                             self._last_reduce, self._last_stop,
                             (REASON_TELEMETRY,) + ((REASON_THERMAL,) if self._latched else ()), problem)
         temp = sample.temp_c  # type: ignore[union-attr]  # _telemetry_problem guarantees a finite temperature
+        self._last_taken_ns = sample.taken_ns if self._last_taken_ns is None else max(self._last_taken_ns, sample.taken_ns)
         cfg = self.config
         blocking = temp >= cfg.block_c or (self._in_block and temp >= cfg.block_c - cfg.block_hysteresis_c)
         if blocking:
@@ -235,4 +244,6 @@ class ThermalPolicy:
         age = sample.age_s(now_ns)
         if age > self.config.stale_after_s:
             return f"stale sample: {age:.1f} s old, limit {self.config.stale_after_s:.0f} s"
+        if self._last_taken_ns is not None and sample.taken_ns < self._last_taken_ns:
+            return "out-of-order sample: older than a reading already evaluated"
         return None
