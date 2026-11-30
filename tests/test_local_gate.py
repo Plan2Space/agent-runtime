@@ -119,6 +119,22 @@ def test_model_not_installed_is_skipped():
     assert ask(GOOD, tags=lambda: ["llama3.1:8b"])["status"] == "SKIPPED_OFFLINE"
 
 
+def test_model_that_does_not_load_falls_back_and_says_so():
+    def review(rep, diff, model):
+        if model == lg.MODEL:
+            return {"model": model, "status": "SKIPPED_OFFLINE", "reason": "HTTPError: 500", "risks": []}
+        return {"model": model, "status": "AGREES", "summary": "ok", "risks": []}
+    out = lg.double_check(report("PASS"), "+x", review=review)
+    assert out["model"] == lg.FALLBACK_MODEL and out["fallback_from"] == lg.MODEL and "500" in out["fallback_reason"]
+
+
+def test_offline_server_does_not_try_a_second_model():
+    calls = []
+    lg.double_check(report("PASS"), "+x", review=lambda r, d, m: calls.append(m) or {
+        "status": "SKIPPED_OFFLINE", "reason": "URLError: refused", "risks": []})
+    assert calls == [lg.MODEL]
+
+
 def test_context_is_explicit_and_truncation_declared():
     r = ask(GOOD, diff="+" + "x" * 500_000)
     assert ask.body["options"]["num_ctx"] == lg.NUM_CTX and r["diff_truncated"] is True

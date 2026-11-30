@@ -23,8 +23,9 @@ from agent_runtime import local_gate as lg  # noqa: E402
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, required=True, help="workspace with apps/, worktrees/ and data/")
-    ap.add_argument("--repo", required=True)
-    ap.add_argument("--pr", required=True, type=int)
+    ap.add_argument("--repo")
+    ap.add_argument("--ai-only", type=Path, metavar="DIR", help="redo only the local model opinion of a finished run")
+    ap.add_argument("--pr", type=int)
     ap.add_argument("--tools", type=Path, help="folder with gitleaks and ruby (default: data/runs/p2s-local-gate/tools)")
     ap.add_argument("--model", default=lg.MODEL)
     ap.add_argument("--publish", action="store_true", help=f"post the commit status {lg.CONTEXT}")
@@ -33,18 +34,24 @@ def main() -> int:
     tmp.mkdir(parents=True, exist_ok=True)
     os.environ.update(TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp))
     tempfile.tempdir = str(tmp)
-    pr = lg.fetch_pr(a.repo, a.pr)
-    if pr["state"] != "OPEN":
-        print(f"PR is {pr['state']}: nothing to gate")
-        return 2
-    rep = lg.run_gate(pr, a.root, a.tools, token=lambda: lg.gh(["auth", "token"]).stdout.strip())
+    if a.ai_only:
+        rep = json.loads((a.ai_only / "report.json").read_text(encoding="utf-8"))
+        rep.setdefault("previous_opinions", []).append(rep.pop("local_model"))
+    else:
+        if not a.repo or not a.pr:
+            ap.error("--repo and --pr are required without --ai-only")
+        pr = lg.fetch_pr(a.repo, a.pr)
+        if pr["state"] != "OPEN":
+            print(f"PR is {pr['state']}: nothing to gate")
+            return 2
+        rep = lg.run_gate(pr, a.root, a.tools, token=lambda: lg.gh(["auth", "token"]).stdout.strip())
     diff = (Path(rep["dir"]) / "diff.patch").read_text(encoding="utf-8")
-    ai = lg.review_with_local_model(rep, diff, a.model)
+    ai = lg.double_check(rep, diff, a.model)
     rep["status"] = lg.commit_status(rep, ai)
     rep["publish"] = {"published": False, "error": "not requested"}
     if a.publish:
         # the status is bound to the tested sha: a push meanwhile leaves the new HEAD without one
-        rep["publish"] = lg.publish(a.repo, pr["sha"], rep["status"])
+        rep["publish"] = lg.publish(rep["repo"], rep["sha"], rep["status"])
     lg.write_reports(rep, ai)
     print(json.dumps({"verdict": rep["verdict"], "sha": rep["sha"], "status": rep["status"], "publish": rep["publish"],
                       "ai": ai["status"], "dir": rep["dir"]}, ensure_ascii=False))

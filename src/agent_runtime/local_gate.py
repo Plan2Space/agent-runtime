@@ -339,6 +339,18 @@ def free_vram_mib() -> int:
         return 0
 
 
+FALLBACK_MODEL = "llama3.1:8b"      # when the 14B does not fit in memory; the report names the model that answered
+
+
+def double_check(rep: dict, diff: str, model: str = MODEL, review: Callable | None = None) -> dict[str, Any]:
+    review = review or review_with_local_model
+    ai = review(rep, diff, model)
+    if "HTTPError" not in ai.get("reason", ""):
+        return ai
+    second = review(rep, diff, FALLBACK_MODEL)
+    return {**second, "fallback_from": model, "fallback_reason": ai["reason"]}
+
+
 def review_with_local_model(rep: dict, diff: str, model: str = MODEL, post: Callable = _post,
                             tags: Callable[[], list[str]] = installed_models) -> dict[str, Any]:
     base: dict[str, Any] = {"model": model, "risks": []}
