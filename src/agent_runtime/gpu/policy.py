@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 from .telemetry import NS_PER_S, TEMP_MAX_C, TEMP_MIN_C, GpuSample, Quality
 
+MAX_STALE_AFTER_S = 30.0       # a reading older than this is never "fresh", whatever the configuration says
 REASON_TELEMETRY = "GPU_TELEMETRY_UNAVAILABLE"
 REASON_THERMAL = "GPU_THERMAL_HOLD"
 
@@ -67,6 +68,8 @@ class ThermalConfig:
             raise ValueError("block_hysteresis_c must be positive and smaller than block_c - no_increase_c")
         if self.resume_hold_s <= 0 or self.stale_after_s <= 0 or self.latch_window_s <= 0 or self.latch_after_blocks < 1:
             raise ValueError("resume_hold_s, stale_after_s, latch_window_s and latch_after_blocks must be positive")
+        if self.stale_after_s > MAX_STALE_AFTER_S:
+            raise ValueError(f"stale_after_s above {MAX_STALE_AFTER_S:.0f} s would admit work on a stale reading")
 
 
 @dataclass(frozen=True)

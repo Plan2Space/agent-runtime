@@ -8,13 +8,16 @@ Contract:
 - Admission needs, in order: a profile that admits, a monitor that has beaten lately, valid and fresh telemetry,
   an open thermal policy, no live lease, no unreturned VRAM from a previous job, no OOM cool-off, known and low
   external load, and a proven VRAM peak that fits after the desktop reserve. Any miss is a typed refusal.
-- A lease is never reused because it expired. An expired lease whose holder is alive blocks the GPU. A lease that
-  ends (released, or its holder died) puts the GPU on HOLD until the VRAM it used has really come back; the pid
-  in a lease is only the wrapper's, so the hold is what protects against a server that kept running.
+- A lease is never reused because it expired, and never dropped because a clock looked odd. It ends only when its
+  holder (pid AND process start time, so a reused pid is not the holder) is gone, or the holder releases it.
+- Every lease that ends leaves the GPU on HOLD. A hold is lifted only by samples that STARTED after it began and
+  show the VRAM back near its pre-job level, continuously for ``hold_settle_s`` (a server that is still loading or
+  unloading must not look recovered because of one early or one lucky reading).
 - Every grant carries a fencing token that only grows. A worker that kept an old token fails ``validate``.
-- Thermal latches and the boot identity are persisted. State that cannot be read closes the gate (latched);
-  only an ABSENT record in a new file means "clean".
-- The telemetry read happens BEFORE the transaction, so a hung driver call can never hold the database.
+- Thermal latches are persisted. A record that cannot be read, or that is missing from a file already in use,
+  closes the gate (latched); only the absence of ANY record in a new file means "clean".
+- The telemetry read happens BEFORE the transaction, and every judgement of age, monitor and expiry uses the
+  clock read INSIDE it, so neither a hung driver call nor a long wait for the database can make a reading look fresh.
 - The arbiter never kills, suspends or signals a process, touches no hardware setting and starts no workload.
 """
 
@@ -32,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .policy import REASON_TELEMETRY, Decision, ThermalPolicy
-from .procs import boot_epoch_s, pid_alive
+from .procs import boot_epoch_s, pid_alive, process_start_time
 from .telemetry import NS_PER_S, GpuSample, Quality, TelemetrySource
 
 REASON_WAIT = "GPU_WAIT"
@@ -44,6 +47,7 @@ DEFAULT_RESERVE_MIB = 2048.0
 OOM_BASE_S = 30.0
 OOM_MAX_S = 1800.0
 VRAM_RECOVERY_TOLERANCE_MIB = 512.0
+HOLD_SETTLE_S = 20.0         # the VRAM must stay back for this long, on samples taken after the hold began
 MONITOR_STALE_S = 10.0       # the monitor beats every 2 s; silent for 10 s, nothing new is admitted
 ISOLATED_CAP_MIB = 4096.0    # an unproven job may only run as a small, isolated benchmark
 BOOT_TOLERANCE_S = 30.0      # the boot time is derived from the wall clock, which jitters
@@ -72,14 +76,17 @@ CREATE TABLE IF NOT EXISTS gpu_fence (gpu_uuid TEXT PRIMARY KEY, token INTEGER N
 CREATE TABLE IF NOT EXISTS gpu_lease (
   gpu_uuid TEXT PRIMARY KEY, owner TEXT NOT NULL, token INTEGER NOT NULL, workload TEXT NOT NULL,
   vram_mib REAL NOT NULL, used_at_grant_mib REAL NOT NULL, pid INTEGER NOT NULL,
-  granted_ns INTEGER NOT NULL, expires_ns INTEGER NOT NULL);
+  granted_ns INTEGER NOT NULL, expires_ns INTEGER NOT NULL, pid_start INTEGER);
 CREATE TABLE IF NOT EXISTS gpu_hold (
-  gpu_uuid TEXT PRIMARY KEY, owner TEXT NOT NULL, baseline_mib REAL NOT NULL, since_ns INTEGER NOT NULL, why TEXT NOT NULL);
+  gpu_uuid TEXT PRIMARY KEY, owner TEXT NOT NULL, baseline_mib REAL NOT NULL, since_ns INTEGER NOT NULL, why TEXT NOT NULL,
+  recovered_since_ns INTEGER, last_ok_ns INTEGER);
 CREATE TABLE IF NOT EXISTS gpu_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS gpu_oom (workload TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gpu_waiters (owner TEXT NOT NULL, workload TEXT NOT NULL, since_ns INTEGER NOT NULL,
   reason TEXT NOT NULL, PRIMARY KEY (owner, workload));
 """
+_ADDED_COLUMNS = (("gpu_lease", "pid_start", "INTEGER"), ("gpu_hold", "recovered_since_ns", "INTEGER"),
+                  ("gpu_hold", "last_ok_ns", "INTEGER"))
 
 
 @dataclass(frozen=True)
@@ -115,7 +122,7 @@ class Advice:
 @dataclass(frozen=True)
 class Released:
     released: bool
-    vram_recovered: bool | None      # None: could not measure; never guessed
+    vram_recovered: bool | None      # what the release itself measured; the GPU stays on hold regardless
     detail: str
 
 
@@ -127,13 +134,16 @@ class GpuArbiter:
     def __init__(self, db_path: str | Path, source: TelemetrySource, *, policy: ThermalPolicy | None = None,
                  gpu_uuid: str | None = None, clock_ns: Callable[[], int] = time.monotonic_ns, lease_s: float = 30.0,
                  reserve_mib: float = DEFAULT_RESERVE_MIB, alive: Callable[[int], bool] = pid_alive,
+                 start_time: Callable[[int], int | None] = process_start_time,
                  on_event: Callable[[str, dict], None] | None = None, monitor_required: bool = True,
                  monitor_stale_s: float = MONITOR_STALE_S, isolated_cap_mib: float = ISOLATED_CAP_MIB,
-                 boot: Callable[[], int | None] = boot_epoch_s):
-        if not _finite(lease_s, reserve_mib, monitor_stale_s, isolated_cap_mib):
-            raise ValueError("lease_s, reserve_mib, monitor_stale_s and isolated_cap_mib must be finite numbers")
-        if lease_s <= 0 or reserve_mib < 0 or monitor_stale_s <= 0 or isolated_cap_mib <= 0:
-            raise ValueError("lease_s, monitor_stale_s and isolated_cap_mib must be positive and reserve_mib not negative")
+                 hold_settle_s: float = HOLD_SETTLE_S, boot: Callable[[], int | None] = boot_epoch_s):
+        """``monitor_required=False`` exists for tests and tools that read the arbiter without a monitor; a service that
+        admits work must leave it True."""
+        if not _finite(lease_s, reserve_mib, monitor_stale_s, isolated_cap_mib, hold_settle_s):
+            raise ValueError("lease_s, reserve_mib, monitor_stale_s, isolated_cap_mib and hold_settle_s must be finite numbers")
+        if lease_s <= 0 or reserve_mib < 0 or monitor_stale_s <= 0 or isolated_cap_mib <= 0 or hold_settle_s < 0:
+            raise ValueError("lease_s, monitor_stale_s and isolated_cap_mib must be positive; reserve_mib and hold_settle_s not negative")
         self._path = str(db_path)
         self._source = source
         self._policy = policy or ThermalPolicy()
@@ -143,16 +153,21 @@ class GpuArbiter:
         self._lease_ns = int(lease_s * NS_PER_S)
         self._reserve = float(reserve_mib)
         self._alive = alive
+        self._start_time = start_time
         self._on_event = on_event or (lambda _name, _data: None)
         self._monitor_required = monitor_required
         self._monitor_stale_ns = int(monitor_stale_s * NS_PER_S)
         self._isolated_cap = float(isolated_cap_mib)
+        self._settle_ns = int(hold_settle_s * NS_PER_S)
         self._boot = boot
         self._mutex = threading.Lock()      # the policy object is shared by the threads of this process
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(self._path, timeout=15)
         try:
             con.executescript(_SCHEMA)
+            for table, column, kind in _ADDED_COLUMNS:
+                if column not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             con.commit()
             row = con.execute("SELECT value FROM gpu_state WHERE key='gpu_uuid'").fetchone()
         finally:
@@ -163,6 +178,10 @@ class GpuArbiter:
     @property
     def lease_seconds(self) -> float:
         return self._lease_s
+
+    @property
+    def thermal_stale_after_s(self) -> float:
+        return self._policy.config.stale_after_s
 
     # ---- plumbing -------------------------------------------------------------------------------------
 
@@ -197,25 +216,24 @@ class GpuArbiter:
     def _put(db, key: str, value: str) -> None:
         db.execute("INSERT INTO gpu_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
-    def _read(self) -> tuple[GpuSample, int]:
-        """Read the source, then the clock, BEFORE any transaction. The sample keeps the time the read STARTED, so a
-        driver call that hangs for 10 s is judged 10 s old, and it can never hold the database while it hangs."""
-        started = self._clock()
-        sample = self._source.read(started)
-        return sample, self._clock()
+    def _read(self) -> GpuSample:
+        """Read the source BEFORE any transaction: a driver call that hangs can never hold the database. The sample keeps
+        the time the read STARTED; callers judge its age by a clock read INSIDE the transaction."""
+        return self._source.read(self._clock())
 
     def _enter(self, db, now: int, events: list) -> None:
-        """A different boot than the one that wrote the leases: every holder is gone, and monotonic times restarted."""
+        """A different boot than the one last seen: monotonic times restarted. Leases and holds are NOT touched (a boot
+        time derived from the wall clock can be wrong after a clock step; a holder is judged by its process, not by
+        the clock). What is stale is the monitor stamp, the OOM cool-offs and the waiters."""
         current = self._boot()
         stored = self._get(db, "lease_boot")
-        if current is not None and stored is not None and abs(int(stored) - current) > BOOT_TOLERANCE_S:
-            n = db.execute("SELECT COUNT(*) FROM gpu_lease").fetchone()[0]
-            db.execute("DELETE FROM gpu_lease")
-            db.execute("DELETE FROM gpu_hold")
+        changed = current is not None and stored is not None and abs(int(stored) - current) > BOOT_TOLERANCE_S
+        if changed:
+            db.execute("DELETE FROM gpu_state WHERE key='monitor_ns'")
             db.execute("UPDATE gpu_oom SET until_ns=MIN(until_ns, ?)", (now + int(OOM_MAX_S * NS_PER_S),))
             db.execute("DELETE FROM gpu_waiters")
-            events.append(("GPU_BOOT_CHANGED", {"leases_dropped": n}))
-        if current is not None and (stored is None or abs(int(stored) - current) > BOOT_TOLERANCE_S):
+            events.append(("GPU_BOOT_CHANGED", {}))
+        if current is not None and (stored is None or changed):
             self._put(db, "lease_boot", str(current))
 
     def _bind(self, db, sample: GpuSample) -> None:
@@ -227,25 +245,37 @@ class GpuArbiter:
             self._put(db, "gpu_uuid", bound)
         self._policy.expected_uuid = bound
 
-    def _thermal(self, db, sample: GpuSample, now: int) -> Decision:
-        self._bind(db, sample)
+    def _load_policy(self, db, now: int) -> int | None:
+        """Bring the in-memory policy to what is stored. Returns the boot time it used."""
         raw = self._get(db, "thermal")
         current_boot = self._boot()
-        if raw is not None:
-            try:
-                state = json.loads(raw)
-            except ValueError:
-                state = None
-            if state is None or not ThermalPolicy.valid_state(state):
-                self._policy.fail_closed()       # unreadable state is not "clean": it needs the owner's reset
-            else:
-                saved_boot = state.get("boot_epoch")
-                same_boot = current_boot is None or saved_boot is None or abs(int(saved_boot) - current_boot) <= BOOT_TOLERANCE_S
-                self._policy.import_state(state, now, same_boot=same_boot)
-        decision = self._policy.evaluate(sample, now)
+        if raw is None:
+            in_use = self._get(db, "gpu_uuid") is not None or db.execute("SELECT 1 FROM gpu_fence LIMIT 1").fetchone() is not None
+            if in_use:
+                self._policy.fail_closed()       # a file that has run before and lost its record is not "new"
+            return current_boot
+        try:
+            state = json.loads(raw)
+        except ValueError:
+            state = None
+        if state is None or not ThermalPolicy.valid_state(state):
+            self._policy.fail_closed()           # unreadable state is not "clean": it needs the owner's reset
+        else:
+            saved_boot = state.get("boot_epoch")
+            same_boot = current_boot is None or saved_boot is None or abs(int(saved_boot) - current_boot) <= BOOT_TOLERANCE_S
+            self._policy.import_state(state, now, same_boot=same_boot)
+        return current_boot
+
+    def _save_policy(self, db, now: int, current_boot: int | None) -> None:
         state = self._policy.export_state(now)
         state["boot_epoch"] = current_boot
         self._put(db, "thermal", json.dumps(state))
+
+    def _thermal(self, db, sample: GpuSample, now: int) -> Decision:
+        current_boot = self._load_policy(db, now)
+        self._bind(db, sample)
+        decision = self._policy.evaluate(sample, now)
+        self._save_policy(db, now, current_boot)
         return decision
 
     def _profile(self, db) -> Profile:
@@ -260,23 +290,57 @@ class GpuArbiter:
         return Lease(row["gpu_uuid"], row["owner"], row["token"], row["workload"], row["vram_mib"], row["pid"],
                      row["granted_ns"], row["expires_ns"])
 
-    @staticmethod
-    def _hold(db, gpu: str, owner: str, baseline: float, now: int, why: str) -> None:
-        db.execute("INSERT INTO gpu_hold(gpu_uuid,owner,baseline_mib,since_ns,why) VALUES(?,?,?,?,?) ON CONFLICT(gpu_uuid) DO UPDATE SET "
-                   "owner=excluded.owner, baseline_mib=MIN(gpu_hold.baseline_mib, excluded.baseline_mib), why=excluded.why",
-                   (gpu, owner, baseline, now, why))
+    def _holder_alive(self, pid: int, started) -> bool:
+        """The holder is the process that took the lease, not whoever has its pid now. When the start time cannot be
+        read the pid alone decides, on the safe side (alive)."""
+        if not self._alive(pid):
+            return False
+        if started is None:
+            return True
+        now_started = self._start_time(pid)
+        return now_started is None or now_started == started
+
+    def _monitor_problem(self, db, now: int) -> str | None:
+        if not self._monitor_required:
+            return None
+        last = self._get(db, "monitor_ns")
+        age_ns = now - int(last) if last else None
+        if age_ns is None or age_ns < 0 or age_ns > self._monitor_stale_ns:
+            return "GPU monitor is not running or is stale: no new heavy work"
+        return None
 
     @staticmethod
-    def _settle_hold(db, sample: GpuSample, events: list):
-        """The hold row if it still stands. It is cleared here, and only here, when a valid sample shows the VRAM back
-        within tolerance of what it was before the job."""
-        if sample.uuid is None or sample.quality is Quality.INVALID or sample.vram_used_mib is None:
-            return db.execute("SELECT * FROM gpu_hold").fetchone()
-        hold = db.execute("SELECT * FROM gpu_hold WHERE gpu_uuid=?", (sample.uuid,)).fetchone()
-        if hold is not None and sample.vram_used_mib <= hold["baseline_mib"] + VRAM_RECOVERY_TOLERANCE_MIB:
-            db.execute("DELETE FROM gpu_hold WHERE gpu_uuid=?", (sample.uuid,))
-            events.append(("GPU_HOLD_CLEARED", {"gpu": sample.uuid, "owner": hold["owner"], "vram_used_mib": sample.vram_used_mib}))
+    def _hold(db, gpu: str, owner: str, baseline: float, now: int, why: str) -> None:
+        """Put the GPU on hold. A new hold restarts the recovery count: nothing measured before ``now`` counts."""
+        db.execute("INSERT INTO gpu_hold(gpu_uuid,owner,baseline_mib,since_ns,why,recovered_since_ns,last_ok_ns) VALUES(?,?,?,?,?,NULL,NULL) "
+                   "ON CONFLICT(gpu_uuid) DO UPDATE SET owner=excluded.owner, "
+                   "baseline_mib=MIN(gpu_hold.baseline_mib, excluded.baseline_mib), since_ns=excluded.since_ns, why=excluded.why, "
+                   "recovered_since_ns=NULL, last_ok_ns=NULL", (gpu, owner, baseline, now, why))
+
+    def _settle_hold(self, db, sample: GpuSample, events: list):
+        """The hold row if it still stands. It is lifted only by samples that STARTED at or after the hold began and
+        show the VRAM within tolerance of what it was before the job, with no gap longer than the thermal continuity
+        limit, for ``hold_settle_s`` in a row. A sample that is invalid, older than the hold or too high restarts it."""
+        hold = db.execute("SELECT * FROM gpu_hold WHERE gpu_uuid=?", (sample.uuid,)).fetchone() if sample.uuid else \
+            db.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
+        if hold is None:
             return None
+        usable = (sample.uuid is not None and sample.quality is not Quality.INVALID and sample.vram_used_mib is not None
+                  and sample.taken_ns >= hold["since_ns"])
+        if not usable or sample.vram_used_mib > hold["baseline_mib"] + VRAM_RECOVERY_TOLERANCE_MIB:
+            if hold["recovered_since_ns"] is not None and usable:
+                db.execute("UPDATE gpu_hold SET recovered_since_ns=NULL, last_ok_ns=NULL WHERE gpu_uuid=?", (hold["gpu_uuid"],))
+            return hold
+        gap_ns = int(self._policy.config.stale_after_s * NS_PER_S)
+        last = hold["last_ok_ns"]
+        began = hold["recovered_since_ns"]
+        if began is None or last is None or sample.taken_ns - last > gap_ns or sample.taken_ns < last:
+            began = sample.taken_ns
+        if sample.taken_ns - began >= self._settle_ns:
+            db.execute("DELETE FROM gpu_hold WHERE gpu_uuid=?", (hold["gpu_uuid"],))
+            events.append(("GPU_HOLD_CLEARED", {"gpu": hold["gpu_uuid"], "owner": hold["owner"], "vram_used_mib": sample.vram_used_mib}))
+            return None
+        db.execute("UPDATE gpu_hold SET recovered_since_ns=?, last_ok_ns=? WHERE gpu_uuid=?", (began, sample.taken_ns, hold["gpu_uuid"]))
         return hold
 
     # ---- admission ------------------------------------------------------------------------------------
@@ -288,10 +352,12 @@ class GpuArbiter:
         if not _finite(vram_mib) or vram_mib <= 0:
             raise ValueError("vram_mib must be a finite positive number")
         events: list[tuple[str, dict]] = []
-        sample, now = self._read()
+        sample = self._read()
+        started = self._start_time(pid)
         with self._mutex, self._tx() as db:
+            now = self._clock()
             self._enter(db, now, events)
-            result = self._decide(db, owner, workload, float(vram_mib), pid, peak_proven, isolated_benchmark, sample, now, events)
+            result = self._decide(db, owner, workload, float(vram_mib), pid, started, peak_proven, isolated_benchmark, sample, now, events)
         self._emit(events)
         return result
 
@@ -301,25 +367,22 @@ class GpuArbiter:
         events.append(("GPU_ADMISSION_REFUSED", {"owner": owner, "workload": workload, "reasons": list(reasons), "detail": detail}))
         return Admission(False, None, tuple(reasons), detail, retry_after_s)
 
-    def _decide(self, db, owner, workload, vram_mib, pid, peak_proven, isolated, sample, now, events) -> Admission:
+    def _decide(self, db, owner, workload, vram_mib, pid, started, peak_proven, isolated, sample, now, events) -> Admission:
         profile = self._profile(db)
         margin, busy_above = _RULES[profile]
         if profile is Profile.GAMING:
             return self._refuse(db, owner, workload, now, (REASON_WAIT,), "profile GAMING: no new heavy AI or render work", events)
         decision = self._thermal(db, sample, now)
-        if self._monitor_required:
-            last = self._get(db, "monitor_ns")
-            age_ns = now - int(last) if last else None
-            if age_ns is None or age_ns < 0 or age_ns > self._monitor_stale_ns:
-                return self._refuse(db, owner, workload, now, (REASON_TELEMETRY,),
-                                    "GPU monitor is not running or is stale: no new heavy work", events)
+        problem = self._monitor_problem(db, now)
+        if problem:
+            return self._refuse(db, owner, workload, now, (REASON_TELEMETRY,), problem, events)
         if not decision.admit_new_heavy:
             return self._refuse(db, owner, workload, now, decision.reasons, decision.detail, events, decision.resume_in_s)
         gpu = sample.uuid
         row = db.execute("SELECT * FROM gpu_lease WHERE gpu_uuid=?", (gpu,)).fetchone()
         if row is not None:
             held = self._lease_from(row)
-            if not self._alive(held.pid):
+            if not self._holder_alive(held.pid, row["pid_start"]):
                 db.execute("DELETE FROM gpu_lease WHERE gpu_uuid=?", (gpu,))
                 self._hold(db, gpu, held.owner, row["used_at_grant_mib"], now, "holder exited")
                 events.append(("GPU_LEASE_RECLAIMED", {"gpu": gpu, "owner": held.owner, "token": held.token, "why": "holder exited"}))
@@ -331,10 +394,14 @@ class GpuArbiter:
                                     max(0.0, (held.expires_ns - now) / NS_PER_S))
         hold = self._settle_hold(db, sample, events)
         if hold is not None:
-            return self._refuse(db, owner, workload, now, (REASON_MEMORY,),
-                                    f"VRAM of the previous job ({hold['owner']}, {hold['why']}) has not come back: "
-                                    f"{sample.vram_used_mib:.0f} MiB used against {hold['baseline_mib']:.0f} MiB before it; "
-                                    f"waiting, or clear_hold() by the owner", events)
+            if sample.vram_used_mib > hold["baseline_mib"] + VRAM_RECOVERY_TOLERANCE_MIB:
+                detail = (f"VRAM of the previous job ({hold['owner']}, {hold['why']}) has not come back: "
+                          f"{sample.vram_used_mib:.0f} MiB used against {hold['baseline_mib']:.0f} MiB before it")
+            else:
+                detail = (f"GPU on hold after the job of {hold['owner']} ({hold['why']}): VRAM must stay back "
+                          f"for {self._settle_ns / NS_PER_S:.0f} s on samples taken after the job ended")
+            return self._refuse(db, owner, workload, now, (REASON_MEMORY,), detail + "; waiting, or clear_hold() by the owner", events,
+                                self._settle_ns / NS_PER_S or None)
         oom = db.execute("SELECT * FROM gpu_oom WHERE workload=?", (workload,)).fetchone()
         if oom is not None and oom["until_ns"] > now:
             wait = (oom["until_ns"] - now) / NS_PER_S
@@ -360,8 +427,9 @@ class GpuArbiter:
         token = (db.execute("SELECT token FROM gpu_fence WHERE gpu_uuid=?", (gpu,)).fetchone() or {"token": 0})["token"] + 1
         db.execute("INSERT INTO gpu_fence(gpu_uuid,token) VALUES(?,?) ON CONFLICT(gpu_uuid) DO UPDATE SET token=excluded.token", (gpu, token))
         lease = Lease(gpu, owner, token, workload, vram_mib, pid, now, now + self._lease_ns)
-        db.execute("INSERT INTO gpu_lease VALUES(?,?,?,?,?,?,?,?,?)",
-                   (gpu, owner, token, workload, vram_mib, sample.vram_used_mib, pid, now, lease.expires_ns))
+        db.execute("INSERT INTO gpu_lease(gpu_uuid,owner,token,workload,vram_mib,used_at_grant_mib,pid,granted_ns,expires_ns,pid_start) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (gpu, owner, token, workload, vram_mib, sample.vram_used_mib, pid, now, lease.expires_ns, started))
         db.execute("DELETE FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload))
         events.append(("GPU_LEASE_GRANTED", {"gpu": gpu, "owner": owner, "workload": workload, "token": token, "vram_mib": vram_mib,
                                              "profile": profile.value, "temp_c": sample.temp_c,
@@ -402,11 +470,12 @@ class GpuArbiter:
         return renewed
 
     def release(self, lease: Lease) -> Released:
-        """Give the lease back. The GPU stays on HOLD until the VRAM the job used has really come back, and it is
-        never assumed: a measurement that fails keeps the hold."""
+        """Give the lease back. The GPU goes on HOLD in every case: it is free again only when samples taken after this
+        moment show the VRAM back and steady for ``hold_settle_s``. ``vram_recovered`` reports what this instant showed."""
         events: list[tuple[str, dict]] = []
-        sample, now = self._read()
+        sample = self._read()
         with self._mutex, self._tx() as db:
+            now = self._clock()
             self._enter(db, now, events)
             row = db.execute("SELECT * FROM gpu_lease WHERE gpu_uuid=?", (lease.gpu_uuid,)).fetchone()
             if row is None or row["token"] != lease.token or row["owner"] != lease.owner:
@@ -414,27 +483,26 @@ class GpuArbiter:
             baseline = row["used_at_grant_mib"]
             db.execute("DELETE FROM gpu_lease WHERE gpu_uuid=?", (lease.gpu_uuid,))
             if sample.quality is Quality.INVALID or sample.vram_used_mib is None:
-                recovered, detail = None, "released; VRAM could not be measured, so the GPU stays on hold until it can"
+                recovered, detail = None, "released; VRAM could not be measured"
             elif sample.vram_used_mib <= baseline + VRAM_RECOVERY_TOLERANCE_MIB:
-                recovered, detail = True, "released"
+                recovered, detail = True, "released; VRAM looked back at this moment"
             else:
                 recovered = False
-                detail = (f"released, but VRAM is {sample.vram_used_mib:.0f} MiB against {baseline:.0f} MiB before the job: "
-                          f"not recovered, the GPU stays on hold")
-            if recovered is not True:
-                self._hold(db, lease.gpu_uuid, lease.owner, baseline, now, "VRAM not recovered at release")
+                detail = f"released, but VRAM is {sample.vram_used_mib:.0f} MiB against {baseline:.0f} MiB before the job: not recovered"
+            self._hold(db, lease.gpu_uuid, lease.owner, baseline, now, "lease released")
             events.append(("GPU_LEASE_RELEASED", {"gpu": lease.gpu_uuid, "owner": lease.owner, "token": lease.token,
                                                   "vram_recovered": recovered}))
         self._emit(events)
-        return Released(True, recovered, detail)
+        return Released(True, recovered, detail + f"; the GPU stays on hold for {self._settle_ns / NS_PER_S:.0f} s of steady VRAM")
 
-    def clear_hold(self) -> int:
-        """The owner's explicit acknowledgement that the VRAM of an ended job is not coming back by itself."""
+    def clear_hold(self, owner: str, since_ns: int) -> int:
+        """The owner's explicit acknowledgement that the VRAM of an ended job is not coming back by itself. It names the
+        hold it has seen (``status()["hold"]`` gives ``owner`` and ``since_ns``), so a stale click clears nothing else."""
         events: list[tuple[str, dict]] = []
         with self._mutex, self._tx() as db:
-            n = db.execute("DELETE FROM gpu_hold").rowcount
+            n = db.execute("DELETE FROM gpu_hold WHERE owner=? AND since_ns=?", (owner, since_ns)).rowcount
             if n:
-                events.append(("GPU_HOLD_CLEARED", {"by": "owner", "holds": n}))
+                events.append(("GPU_HOLD_CLEARED", {"by": "owner", "hold_owner": owner, "since_ns": since_ns}))
         self._emit(events)
         return n
 
@@ -447,7 +515,7 @@ class GpuArbiter:
             self._enter(db, now, events)
             for row in db.execute("SELECT * FROM gpu_lease").fetchall():
                 held = self._lease_from(row)
-                if not self._alive(held.pid):
+                if not self._holder_alive(held.pid, row["pid_start"]):
                     db.execute("DELETE FROM gpu_lease WHERE gpu_uuid=?", (held.gpu_uuid,))
                     self._hold(db, held.gpu_uuid, held.owner, row["used_at_grant_mib"], now, "holder exited (reconcile)")
                     reclaimed.append(held)
@@ -460,8 +528,9 @@ class GpuArbiter:
     def advise(self, lease: Lease) -> Advice:
         """What the holder should do now. The holder acts at a safe point; the arbiter never forces it."""
         events: list[tuple[str, dict]] = []
-        sample, now = self._read()
+        sample = self._read()
         with self._mutex, self._tx() as db:
+            now = self._clock()
             self._enter(db, now, events)
             if self._current(db, lease, now) is None:
                 advice = Advice(False, False, True, (REASON_LEASE_LOST,), "lease lost or superseded: stop at a safe point")
@@ -476,11 +545,12 @@ class GpuArbiter:
 
     def tick(self) -> Decision:
         """One monitor beat (called every ~2 s by ``GpuMonitor``): read, evaluate the thermal policy, persist its
-        latches, and stamp the watchdog. Without these beats the cool-down can never be 'continuous' and a request
-        finds the monitor stale and refuses (GPU-R03)."""
+        latches, count the VRAM recovery of a hold, and stamp the watchdog. Without these beats the cool-down can
+        never be 'continuous' and a request finds the monitor stale and refuses (GPU-R03)."""
         events: list[tuple[str, dict]] = []
-        sample, now = self._read()
+        sample = self._read()
         with self._mutex, self._tx() as db:
+            now = self._clock()
             self._enter(db, now, events)
             decision = self._thermal(db, sample, now)
             self._settle_hold(db, sample, events)
@@ -494,16 +564,19 @@ class GpuArbiter:
 
     def routing_free_vram_mib(self) -> int:
         """VRAM the Task Router may count on (``Resources.free_vram_mib``): free, minus the desktop reserve and the
-        profile margin. Zero, never a guess, when telemetry is unusable, the profile is GAMING, a lease or a hold is
-        in place, or the load from someone else is high or unknown."""
+        profile margin. Zero, never a guess, when the monitor is not beating, telemetry is unusable, the profile is
+        GAMING, a lease or a hold is in place, or the load from someone else is high or unknown."""
         events: list[tuple[str, dict]] = []
-        sample, now = self._read()
+        sample = self._read()
         with self._mutex, self._tx() as db:
+            now = self._clock()
             self._enter(db, now, events)
             profile = self._profile(db)
             decision = self._thermal(db, sample, now)
             held = self._settle_hold(db, sample, events)
             if profile is Profile.GAMING or not decision.admit_new_heavy or sample.uuid is None:
+                free = 0
+            elif self._monitor_problem(db, now):
                 free = 0
             elif db.execute("SELECT 1 FROM gpu_lease WHERE gpu_uuid=?", (sample.uuid,)).fetchone() is not None:
                 free = 0
@@ -547,22 +620,23 @@ class GpuArbiter:
 
     def reset_thermal_latch(self) -> None:
         """The owner's explicit acknowledgement after a repeated incident or unreadable state (GPU-R05). It clears the
-        latch, not the cool-down: the GPU still has to be cool for the full hold."""
+        latch, not the cool-down: the GPU still has to be cool for the full hold. The stored state is loaded first, so
+        a standing request to reduce or stop survives the reset."""
         events: list[tuple[str, dict]] = []
         with self._mutex, self._tx() as db:
             now = self._clock()
+            current_boot = self._load_policy(db, now)
             self._policy.reset()
-            state = self._policy.export_state(now)
-            state["boot_epoch"] = self._boot()
-            self._put(db, "thermal", json.dumps(state))
+            self._save_policy(db, now, current_boot)
             events.append(("GPU_THERMAL_LATCH_RESET", {}))
         self._emit(events)
 
     def status(self) -> dict:
         """Everything the UI shows, read from here so the UI keeps no policy of its own (GPU-R12)."""
         events: list[tuple[str, dict]] = []
-        sample, now = self._read()
+        sample = self._read()
         with self._mutex, self._tx() as db:
+            now = self._clock()
             self._enter(db, now, events)
             decision = self._thermal(db, sample, now)
             row = db.execute("SELECT * FROM gpu_lease WHERE gpu_uuid=?", (sample.uuid,)).fetchone() if sample.uuid else None
@@ -581,7 +655,8 @@ class GpuArbiter:
                 "lease": None if row is None else {"owner": row["owner"], "workload": row["workload"], "token": row["token"],
                                                    "vram_mib": row["vram_mib"], "pid": row["pid"],
                                                    "expires_in_s": (row["expires_ns"] - now) / NS_PER_S},
-                "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "baseline_mib": hold["baseline_mib"]},
+                "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "baseline_mib": hold["baseline_mib"],
+                                                   "since_ns": hold["since_ns"]},
                 "waiters": waiters,
                 "oom_cool_off": oom,
             }

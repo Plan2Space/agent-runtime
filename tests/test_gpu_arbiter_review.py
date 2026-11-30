@@ -40,14 +40,16 @@ class World:
     def __init__(self, tmp_path, *, boot=10_000, name="gpu.sqlite"):
         self.clock, self.src = Clock(), Source()
         self.alive = {111, 222, 333}
+        self.starts = {}
         self.boot_box = [boot]
         self.path = tmp_path / name
         self.arb = self.make()
 
     def make(self, **kw):
         kw.setdefault("monitor_required", False)
+        kw.setdefault("hold_settle_s", 0.0)
         return GpuArbiter(self.path, self.src, clock_ns=self.clock, lease_s=30, alive=lambda pid: pid in self.alive,
-                          boot=lambda: self.boot_box[0], **kw)
+                          start_time=lambda pid: self.starts.get(pid), boot=lambda: self.boot_box[0], **kw)
 
     def grant(self, arb=None, owner="a", workload="llama", vram=8000.0, pid=111, **kw):
         return (arb or self.arb).request(owner, workload, vram, pid, peak_proven=kw.pop("peak_proven", True), **kw)
@@ -129,7 +131,9 @@ def test_the_owner_can_clear_a_hold_explicitly(w):
     w.src.used = 11000.0
     w.arb.release(lease)
     assert not w.grant(owner="b", pid=222, vram=1000.0).granted
-    assert w.arb.clear_hold() == 1
+    hold = w.arb.status()["hold"]
+    assert w.arb.clear_hold("someone-else", hold["since_ns"]) == 0 and w.arb.clear_hold(hold["owner"], hold["since_ns"] + 1) == 0
+    assert w.arb.clear_hold(hold["owner"], hold["since_ns"]) == 1
     assert w.grant(owner="b", pid=222, vram=1000.0).granted
 
 
@@ -175,14 +179,40 @@ def test_a_reboot_that_lands_two_seconds_after_the_saved_clock_is_still_a_reboot
 
 # ---- 95-3: a reboot is a reboot, whatever the new uptime ----------------------------------------------------
 
-def test_a_reboot_drops_the_leases_of_the_previous_boot(tmp_path):
+def test_after_a_reboot_the_dead_holders_lease_becomes_a_hold_that_settles(tmp_path):
     w = World(tmp_path)
     w.grant()
+    w.alive.discard(111)                                # a real reboot: the old process is gone
     w.boot_box[0] = 90_000                              # a different boot
     w.clock.advance(5_000)
     fresh = w.make()
     r = w.grant(arb=fresh, owner="b", pid=222)
     assert r.granted and r.lease.token == 2            # the fencing token survives the reboot
+
+
+def test_a_clock_step_that_looks_like_a_reboot_never_drops_a_live_holders_lease(tmp_path):
+    """The boot time comes from the wall clock; an NTP step or drift must not free a GPU that is still in use."""
+    w = World(tmp_path)
+    lease = w.grant().lease
+    w.src.used = 11000.0                                # the holder's model is loaded
+    w.boot_box[0] = 10_000 + 40                         # the wall clock stepped by 40 s: "a different boot"
+    fresh = w.make()
+    r = w.grant(arb=fresh, owner="b", pid=222, vram=1000.0)
+    assert not r.granted and "held by a" in r.detail
+    assert fresh.validate(lease)
+    assert fresh.release(lease).released                # the legitimate release still works and leaves its hold
+    assert fresh.status()["hold"] is not None
+
+
+def test_a_boot_change_forgets_the_old_monitor_stamp(tmp_path):
+    """A monitor stamp from before a reboot must not make a dead monitor look alive."""
+    w = World(tmp_path)
+    arb = w.make(monitor_required=True, monitor_stale_s=10.0)
+    arb.tick()
+    w.boot_box[0] = 90_000
+    w.clock.advance(3)                                  # the new uptime lands 3 s after the last stamp
+    r = w.make(monitor_required=True, monitor_stale_s=10.0).request("a", "x", 1000.0, 111, peak_proven=True)
+    assert not r.granted and "monitor" in r.detail
 
 
 def test_a_reboot_with_a_larger_uptime_still_restarts_the_cool_down(tmp_path):

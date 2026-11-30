@@ -27,7 +27,7 @@ class WallSource:
 @pytest.fixture
 def arb(tmp_path):
     src = WallSource()
-    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False), src
+    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False, hold_settle_s=0.0), src
 
 
 def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):

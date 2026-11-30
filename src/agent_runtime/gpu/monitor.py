@@ -25,6 +25,10 @@ class GpuMonitor:
                  on_error: Callable[[BaseException], None] | None = None):
         if interval_s <= 0:
             raise ValueError("interval_s must be positive")
+        limit = arbiter.thermal_stale_after_s / 2
+        if interval_s > limit:
+            raise ValueError(f"interval_s {interval_s} is above {limit:.1f} s (half the continuity limit): the cool-down could never "
+                             f"count as continuous and the gate would stay shut")
         self._arbiter = arbiter
         self._interval = interval_s
         self._on_error = on_error or (lambda _exc: None)
