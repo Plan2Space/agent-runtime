@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -147,7 +147,8 @@ def _runtime(c: Ctx) -> list[Step]:
             Step("install-check: verify", [exe, "-c", code]),
             Step("install-check: pytest", [exe, "-m", "pytest", "-q", "tests/install", "-p", "no:cacheprovider",
                                            "--basetemp", str(c.tmp / "pti")], "pytest")]
-    return out
+    # this repo's CI does not force UTF-8 and its tests decode the output of Windows tools
+    return [replace(s, env={**s.env, "PYTHONUTF8": "0"}) for s in out]
 
 
 RECIPES: dict[str, Callable[[Ctx], list[Step]]] = {
@@ -167,7 +168,8 @@ def recipe(name: str, c: Ctx) -> list[Step]:
 
 # ---------------------------------------------------------------- running
 def gate_env(tmp: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k) and k not in ("VIRTUAL_ENV", "PYTHONPATH")}
+    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)
+           and not k.upper().startswith(("PYTHON", "UV_")) and k not in ("VIRTUAL_ENV", "__PYVENV_LAUNCHER__")}
     env.update(TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
                GIT_LFS_SKIP_SMUDGE="1", UV_PYTHON_DOWNLOADS="never", NO_COLOR="1",
                GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.autocrlf", GIT_CONFIG_VALUE_0="false")
