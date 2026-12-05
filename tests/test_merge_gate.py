@@ -8,7 +8,7 @@ from agent_runtime.event_store import EventStore
 from agent_runtime.merge_gate import (GateStatus, GhCli, MergeOutcome, PrSnapshot, ci_state, normalize_approvers,
                                       run_gate)
 
-REPO = "Plan2Space/agent-runtime"
+REPO = "example-org/agent-runtime"   # outside Plan2Space: the check-run rule; Plan2Space repos need the local gate (test_merge_gate_local_status)
 H1 = "1" * 40
 H2 = "2" * 40
 GREEN = [{"name": "test", "status": "completed", "conclusion": "success"},
