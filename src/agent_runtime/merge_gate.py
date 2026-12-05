@@ -36,8 +36,9 @@ from .approval import (ApprovalError, ApprovalRecord, classify_risk, from_github
                        payload_contains_approval_grammar)
 
 GREEN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
-# private repos: GitHub Actions does not run there, so the local gate status is REQUIRED (on top of any check-run present)
-LOCAL_GATE_REPOS = frozenset({"plan2space/engineering-specs", "plan2space/evidence", "plan2space/sketchup-mcp-next"})
+# GitHub Actions is disabled on every Plan2Space repo (owner decision, 2026-12-05): no check-run will appear, so the
+# local gate status at the exact HEAD is REQUIRED there (a red check-run, if any, still blocks).
+LOCAL_GATE_ORG = "plan2space/"
 AUTO_MERGE_LEVELS = ("LOW", "MEDIUM")   # HIGH is never merged by the runtime
 
 
@@ -111,7 +112,7 @@ def ci_state(checks: Iterable[Mapping[str, Any]]) -> str:
 
 
 def needs_local_gate(repo: str) -> bool:
-    return repo.lower() in LOCAL_GATE_REPOS
+    return repo.lower().startswith(LOCAL_GATE_ORG)
 
 
 def local_gate_reasons(s: PrSnapshot, publishers: Iterable[str]) -> list[str]:
@@ -135,7 +136,7 @@ def local_gate_reasons(s: PrSnapshot, publishers: Iterable[str]) -> list[str]:
 
 
 def gate_ci(s: PrSnapshot, publishers: Iterable[str]) -> tuple[str, list[str]]:
-    """check-runs for every repo; the private ones ALSO need the local gate. A red check-run still blocks them."""
+    """check-runs for every repo; the Plan2Space ones ALSO need the local gate. A red check-run still blocks them."""
     ci = ci_state(s.checks)
     if not needs_local_gate(s.repo):
         return ci, []

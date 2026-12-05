@@ -29,7 +29,7 @@ def main() -> int:
     ap.add_argument("--approver", action="append", default=[], metavar="LEVEL=LOGIN",
                     help="login whose APPROVED review lets the runtime merge that level (repeatable); HIGH is ignored")
     ap.add_argument("--local-gate-publisher", action="append", default=[], metavar="LOGIN",
-                    help="login whose p2s/local-gate status counts on the private repos (repeatable); none = they block")
+                    help="login whose p2s/local-gate status counts on the Plan2Space repos (repeatable); none = they block")
     ap.add_argument("--base", default="main")
     ap.add_argument("--execute", action="store_true", help="really merge LOW / approved MEDIUM. Default: dry-run")
     ap.add_argument("--log", type=Path)

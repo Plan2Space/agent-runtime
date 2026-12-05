@@ -2,10 +2,15 @@
 
 O merge gate lê um PR no GitHub, classifica o risco, confere CI e aprovações e decide.
 
+> **GitHub Actions está desativado em todos os repos Plan2Space (decisão do proprietário, 2026-12-05).** Em repos
+> `Plan2Space/*` o "CI" do gate é o status `p2s/local-gate` no HEAD exato, publicado por um login passado em
+> `--local-gate-publisher`; sem ele o PR é `NOT_ELIGIBLE`. Check-run vermelho, se existir, continua bloqueando. Nada de CI
+> pago substituto.
+
 | Risco | O runtime mergeia? |
 |---|---|
-| LOW (só documentação não executável) | sim, com CI verde e evidência no corpo do PR |
-| MEDIUM | sim, com CI verde, evidência **e** review do GitHub `APPROVED` no HEAD exato por um login configurado como aprovador MEDIUM, que não seja o autor do PR |
+| LOW (só documentação não executável) | sim, com `p2s/local-gate` = success no HEAD exato (publicado por login configurado) e evidência no corpo do PR |
+| MEDIUM | sim, com `p2s/local-gate` = success no HEAD exato, evidência **e** review do GitHub `APPROVED` no HEAD exato por um login configurado como aprovador MEDIUM, que não seja o autor do PR |
 | HIGH | **nunca**, mesmo com review aprovado. O mantenedor aprova e o coordenador faz o merge travado no HEAD |
 
 ## Rodar
@@ -13,7 +18,7 @@ O merge gate lê um PR no GitHub, classifica o risco, confere CI e aprovações 
 Sempre de dentro do repositório, com o venv dele. O padrão é **dry-run**: decide e grava o fato, sem mergear.
 
 ```powershell
-.venv\Scripts\python.exe scripts\merge_gate.py --repo Plan2Space/agent-runtime --pr <n> --store <events.sqlite> --approver MEDIUM=<reviewer-login> --log <gate.jsonl>
+.venv\Scripts\python.exe scripts\merge_gate.py --repo Plan2Space/agent-runtime --pr <n> --store <events.sqlite> --approver MEDIUM=<reviewer-login> --local-gate-publisher <login> --log <gate.jsonl>
 ```
 
 Para mergear de verdade, acrescente `--execute`. `--approver NIVEL=LOGIN` é configuração (repita para vários

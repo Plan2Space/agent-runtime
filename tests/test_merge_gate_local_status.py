@@ -1,4 +1,4 @@
-"""merge gate: the private repos require the commit status p2s/local-gate at the exact HEAD. Additive: check-runs, review,
+"""merge gate: every Plan2Space repo requires the commit status p2s/local-gate at the exact HEAD (Actions is off). Additive: check-runs, review,
 approval and the HIGH rule stay as they were."""
 import sys
 from dataclasses import replace
@@ -75,8 +75,8 @@ def test_a_red_or_pending_check_run_still_blocks_a_private_repo(checks):
     assert r.status == GateStatus.NOT_ELIGIBLE and not gh.merges
 
 
-@pytest.mark.parametrize("repo", ["Plan2Space/agent-bar", "Plan2Space/agent-runtime"])
-def test_public_repos_keep_using_check_runs_only(repo):
+@pytest.mark.parametrize("repo", ["example-org/agent-bar", "example-org/agent-runtime"])  # outside Plan2Space
+def test_repos_outside_plan2space_keep_using_check_runs_only(repo):
     assert go([], repo=repo, checks=GREEN)[0].status == GateStatus.MERGED
     assert go([st()], repo=repo, checks=())[0].status == GateStatus.NOT_ELIGIBLE
     assert go([st()], repo=repo, checks=RED)[0].status == GateStatus.NOT_ELIGIBLE
@@ -106,9 +106,32 @@ def test_the_model_opinion_in_the_description_is_not_read():
     assert local_gate_reasons(replace(snap(), repo=PRIVATE[0], statuses=[warn]), [BOT]) == []
 
 
-def test_adapter_reads_statuses_only_for_private_repos(monkeypatch):
+def test_adapter_reads_statuses_only_for_plan2space_repos(monkeypatch):
     api = rest(MEDIUM_FILES)
-    assert canned(api).snapshot("Plan2Space/agent-runtime", 7).statuses == []
-    private = {k.replace("Plan2Space/agent-runtime", PRIVATE[1]): v for k, v in api.items()}
+    assert canned(api).snapshot("example-org/agent-runtime", 7).statuses == []
+    private = {k.replace("example-org/agent-runtime", PRIVATE[1]): v for k, v in api.items()}
     private[f"repos/{PRIVATE[1]}/commits/{H1}/statuses"] = [st()]
     assert canned(private).snapshot(PRIVATE[1], 7).statuses == [st()]
+
+
+# 2026-12-05: GitHub Actions is disabled on every Plan2Space repo (owner decision); no check-run will ever appear again.
+EVERY = ["Plan2Space/agent-runtime", "Plan2Space/agent-bar", "Plan2Space/sketchup-mcp",
+         "Plan2Space/design-library", "Plan2Space/claude-engineering-skills"]
+
+
+@pytest.mark.parametrize("repo", EVERY)
+def test_actions_off_any_plan2space_repo_is_certified_by_the_local_gate_alone(repo):
+    r, _ = go([st()], repo=repo)
+    assert r.ci_state == "success", r.reasons
+
+
+@pytest.mark.parametrize("repo", EVERY)
+def test_actions_off_any_plan2space_repo_without_local_gate_blocks(repo):
+    r, gh = go([], repo=repo)
+    assert r.status == GateStatus.NOT_ELIGIBLE and not gh.merges
+    assert any("no status at HEAD" in x for x in r.reasons)
+
+
+def test_repo_outside_plan2space_keeps_the_check_run_rule():
+    r, _ = go([], repo="someone/else", checks=GREEN)
+    assert r.ci_state == "success"
