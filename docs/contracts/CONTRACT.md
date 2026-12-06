@@ -135,3 +135,20 @@ sem sobreposição); spans abertos ficam de fora dos números. Limites: 4 KiB, t
 Entre duas versões concluídas do mesmo `span_id` vale a mais recente (id do evento). `parent_span_id` é informativo: o resumo não
 o usa e o validador só recusa o span que é pai de si mesmo (ciclos maiores não são detectados). Categoria sem nenhum span concluído
 é `null` no resumo, nunca 0.
+
+### Emissor de heartbeat (sessão → EventStore): `python -m agent_runtime.heartbeat`
+
+Uma chamada = um heartbeat no EventStore existente (`EVENT_STORE_DB_PATH` ou `--db`); sem daemon, sem segundo banco. Briefs de
+sessão devem incluir as chamadas de início, por etapa e fim:
+
+```
+python -m agent_runtime.heartbeat --session P2S-S1-A-RENDER --state running --task "render 3 câmeras" --stage export
+python -m agent_runtime.heartbeat --session P2S-S1-A-RENDER --state running --progress 2/3 --unit câmeras
+python -m agent_runtime.heartbeat --session P2S-S1-A-RENDER --state done
+```
+
+`--state`: `running`, `waiting` (dependência), `resource` (recurso), `done` (IDLE), `failed`. Só os campos passados são escritos
+(ausente = desconhecido); `--progress n/N` exige `--unit`; `started_at` é do primeiro heartbeat da execução e é mantido até
+`done`/`failed`; heartbeat idêntico dentro de `--throttle-s` (padrão 10 s) é descartado, mudança de estado nunca. Saída: 0
+escrito/descartado, 2 argumentos ou banco ausente, 3 contrato recusou. Hooks do Claude Code poderiam automatizar as chamadas,
+mas isso é configuração persistente do Felipe e não faz parte deste emissor.
