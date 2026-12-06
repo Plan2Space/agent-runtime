@@ -152,3 +152,5 @@ python -m agent_runtime.heartbeat --session P2S-S1-A-RENDER --state done
 `done`/`failed`; heartbeat idêntico dentro de `--throttle-s` (padrão 10 s) é descartado, mudança de estado nunca. Saída: 0
 escrito/descartado, 2 argumentos ou banco ausente, 3 contrato recusou. Hooks do Claude Code poderiam automatizar as chamadas,
 mas isso é configuração persistente do Felipe e não faz parte deste emissor.
+
+O emissor recusa (exit 2) um EventStore inexistente — a primeira criação exige `--create-db`; uma batida anterior com mais de 6 h (`--stale-s`) ou `UNKNOWN` não doa o `started_at`; `--progress` inválido sai com 2.
