@@ -17,10 +17,11 @@ from agent_runtime.event_store import EventStore
 
 SESSION_HEARTBEAT_SCHEMA = "session_heartbeat/1.0"
 EVENT_TYPE = "SESSION_HEARTBEAT"
-_OPTIONAL_STR = ("name", "goal", "current_task", "current_stage", "model", "blocked_reason", "parent_run_id", "executor_id")
+_OPTIONAL_STR = ("progress_unit", "name", "goal", "current_task", "current_stage", "model", "blocked_reason", "parent_run_id", "executor_id")
 _OPTIONAL_LISTS = ("agents", "depends_on", "links", "resource_claims")
 MAX_TEXT = 1024        # characters per free-text field
 MAX_ITEMS = 64         # items per list
+MAX_BYTES = 8192       # whole payload, extra unknown fields included
 # Consumers MUST render every free-text field and `links` as plain text: never markup, never a command, never an auto-opened URL.
 
 
@@ -29,6 +30,21 @@ def _ts(v: str) -> datetime:
 
 
 def validate_session_heartbeat(rec: Mapping[str, Any]) -> Mapping[str, Any]:
+    if not isinstance(rec, Mapping):
+        raise RecordError("heartbeat must be an object")
+    try:
+        size = len(json.dumps(rec, sort_keys=True))
+    except (TypeError, ValueError):
+        raise RecordError("heartbeat is not JSON-serialisable") from None
+    if size > MAX_BYTES:
+        raise RecordError(f"heartbeat larger than {MAX_BYTES} bytes")
+    try:
+        return _validate(rec)
+    except (OverflowError, AttributeError, TypeError) as exc:                  # hostile shapes surface as RecordError
+        raise RecordError(f"malformed heartbeat: {exc.__class__.__name__}") from None
+
+
+def _validate(rec: Mapping[str, Any]) -> Mapping[str, Any]:
     _check_schema(rec, SESSION_HEARTBEAT_SCHEMA)
     _req(rec, "session_id", (str,))
     if not rec["session_id"].strip():
@@ -73,7 +89,7 @@ def latest_heartbeats(store: EventStore) -> dict[str, dict]:
         try:
             rec = json.loads(ev["payload"])
             validate_session_heartbeat(rec)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError, OverflowError):
             continue
         cur = best.get(rec["session_id"])
         if cur is None or _ts(rec["ts"]) >= _ts(cur["ts"]):

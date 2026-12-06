@@ -73,7 +73,7 @@ def test_different_content_in_the_same_second_is_not_swallowed(tmp_path):
     st = _store(tmp_path)
     emit_heartbeat(st, "S", "RUNNING", now=T0)
     _, created = emit_heartbeat(st, "S", "FAILED", now=T0)
-    assert created and latest_heartbeats(st)["S"]["activity_state"] in {"RUNNING", "FAILED"}
+    assert created and latest_heartbeats(st)["S"]["activity_state"] == "FAILED"
 
 
 @pytest.mark.parametrize("bad", [_rec(activity_state=["RUNNING"]), _rec(goal="x" * 2000), _rec(links=["l"] * 65),
@@ -81,3 +81,19 @@ def test_different_content_in_the_same_second_is_not_swallowed(tmp_path):
 def test_hostile_shapes_raise_record_error_not_type_error(bad):
     with pytest.raises(RecordError):
         validate_session_heartbeat(bad)
+
+
+@pytest.mark.parametrize("bad", [_rec(progress_current=10**400, progress_total=10**400, progress_unit="x"),
+                                 _rec(progress_unit="u" * 2000, progress_current=1), _rec(extra="x" * 9000), [1, 2]])
+def test_overflow_oversize_and_non_object_are_record_errors(bad):
+    with pytest.raises(RecordError):
+        validate_session_heartbeat(bad)
+
+
+def test_garbage_payloads_never_break_the_latest_read(tmp_path):
+    st = _store(tmp_path)
+    emit_heartbeat(st, "S", "IDLE", now=T0)
+    st.publish("SESSION_HEARTBEAT", "g1", "session:g", [1, 2], aggregate_type="session")
+    st.publish("SESSION_HEARTBEAT", "g2", "session:g", _rec(progress_current=10**400, progress_total=10**400,
+                                                           progress_unit="x"), aggregate_type="session")
+    assert set(latest_heartbeats(st)) == {"S"}

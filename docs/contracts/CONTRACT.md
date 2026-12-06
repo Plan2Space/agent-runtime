@@ -122,3 +122,5 @@ Regra de testes: `tests/contract/` usa somente a superfície listada acima. Ele 
 Campo ausente = desconhecido (nunca preenchido por palpite); heartbeat velho é STALE no consumidor. Textos livres e
 `links` são sempre texto puro. Validação em `agent_runtime.session_heartbeat`; leitura do mais novo por sessão em
 `latest_heartbeats` (compara por instante, não por texto).
+Limites: payload até 8 KiB, textos 1024 caracteres, listas 64 itens. Retenção/compactação de heartbeats antigos ainda não existe
+(seguimento conhecido: `latest_heartbeats` lê todos os heartbeats por tipo).
