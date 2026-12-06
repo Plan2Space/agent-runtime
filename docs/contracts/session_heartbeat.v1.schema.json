@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "session_heartbeat/1.0",
-  "description": "What a P2S session says about itself (MISSION-CONTROL-002 MC-R26). Stored as EventStore event SESSION_HEARTBEAT (RECORDED). Absent field = unknown; consumers never guess it. Validation lives in agent_runtime/session_heartbeat.py.",
+  "description": "What a P2S session says about itself (MISSION-CONTROL-002 MC-R26). Stored as EventStore event SESSION_HEARTBEAT (RECORDED). Absent field = unknown; consumers never guess it. Validation lives in agent_runtime/session_heartbeat.py. Free-text fields (name, goal, current_task, blocked_reason, links...) are capped at 1024 characters and lists at 64 items; consumers MUST render them as plain text, never markup, commands or auto-opened URLs. Same-second heartbeats with different content are different events.",
   "type": "object",
   "required": ["schema", "session_id", "ts", "activity_state"],
   "properties": {

@@ -6,6 +6,7 @@ RECORDED event type in the existing EventStore (``SESSION_HEARTBEAT``).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -17,7 +18,14 @@ from agent_runtime.event_store import EventStore
 SESSION_HEARTBEAT_SCHEMA = "session_heartbeat/1.0"
 EVENT_TYPE = "SESSION_HEARTBEAT"
 _OPTIONAL_STR = ("name", "goal", "current_task", "current_stage", "model", "blocked_reason", "parent_run_id", "executor_id")
-_OPTIONAL_LISTS = ("agents", "depends_on", "links")
+_OPTIONAL_LISTS = ("agents", "depends_on", "links", "resource_claims")
+MAX_TEXT = 1024        # characters per free-text field
+MAX_ITEMS = 64         # items per list
+# Consumers MUST render every free-text field and `links` as plain text: never markup, never a command, never an auto-opened URL.
+
+
+def _ts(v: str) -> datetime:
+    return datetime.fromisoformat(v.replace("Z", "+00:00"))
 
 
 def validate_session_heartbeat(rec: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -28,44 +36,46 @@ def validate_session_heartbeat(rec: Mapping[str, Any]) -> Mapping[str, Any]:
     _req(rec, "ts", (str,))
     _utc_ts(rec["ts"])
     state = rec.get("activity_state")
-    if state is None:
-        raise RecordError("activity_state is required (UNKNOWN is a valid value)")
+    if not isinstance(state, str) or state not in ACTIVITY_STATES:
+        raise RecordError(f"activity_state must be one of the known states (UNKNOWN is valid), got {state!r}")
     for k in _OPTIONAL_STR:
-        if rec.get(k) is not None and (not isinstance(rec[k], str) or not rec[k].strip()):
-            raise RecordError(f"field {k!r} must be a non-empty string or null")
+        v = rec.get(k)
+        if v is not None and (not isinstance(v, str) or not v.strip() or len(v) > MAX_TEXT):
+            raise RecordError(f"field {k!r} must be a non-empty string up to {MAX_TEXT} characters, or null")
+    if len(rec["session_id"]) > MAX_TEXT:
+        raise RecordError("session_id too long")
     for k in _OPTIONAL_LISTS:
         v = rec.get(k)
-        if v is not None and (not isinstance(v, list) or not all(isinstance(x, str) and x for x in v)):
-            raise RecordError(f"field {k!r} must be a list of non-empty strings")
-    _check_correlation({k: v for k, v in rec.items() if k not in ("session_id",)} | {"session_id": rec["session_id"]})
-    if state not in ACTIVITY_STATES:
-        raise RecordError(f"unknown activity_state {state!r}")
+        if v is not None and (not isinstance(v, list) or len(v) > MAX_ITEMS
+                              or not all(isinstance(x, str) and x and len(x) <= MAX_TEXT for x in v)):
+            raise RecordError(f"field {k!r} must be a list of up to {MAX_ITEMS} non-empty strings")
+    _check_correlation(rec)
     return rec
 
 
 def emit_heartbeat(store: EventStore, session_id: str, activity_state: str, *, now: datetime | None = None,
                    **fields: Any) -> tuple[int, bool]:
-    """Validate and record one heartbeat. Idempotent per (session, second)."""
+    """Validate and record one heartbeat. Idempotent per (session, second, content): the same content twice is one event,
+    but a DIFFERENT state in the same second is a new event (a FAILED must never be swallowed by an earlier RUNNING)."""
     ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     rec = {"schema": SESSION_HEARTBEAT_SCHEMA, "session_id": session_id, "ts": ts.isoformat().replace("+00:00", "Z"),
            "activity_state": activity_state, **{k: v for k, v in fields.items() if v is not None}}
     validate_session_heartbeat(rec)
-    return store.publish(EVENT_TYPE, f"hb:{session_id}:{rec['ts']}", f"session:{session_id}", rec,
+    digest = hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()[:16]
+    return store.publish(EVENT_TYPE, f"hb:{session_id}:{rec['ts']}:{digest}", f"session:{session_id}", rec,
                          aggregate_type="session", producer=session_id)
 
 
 def latest_heartbeats(store: EventStore) -> dict[str, dict]:
     """Newest valid heartbeat per session (by its own ``ts``). Invalid payloads are skipped, never repaired."""
     best: dict[str, dict] = {}
-    for ev in store.events():
-        if ev["event_type"] != EVENT_TYPE:
-            continue
+    for ev in store.events_by_type(EVENT_TYPE):
         try:
             rec = json.loads(ev["payload"])
             validate_session_heartbeat(rec)
         except (ValueError, TypeError):
             continue
         cur = best.get(rec["session_id"])
-        if cur is None or rec["ts"] >= cur["ts"]:
+        if cur is None or _ts(rec["ts"]) >= _ts(cur["ts"]):
             best[rec["session_id"]] = rec
     return best

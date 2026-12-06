@@ -42,7 +42,8 @@ def test_emit_is_recorded_not_consumable_and_idempotent(tmp_path):
     st = _store(tmp_path)
     eid, created = emit_heartbeat(st, "S1", "RUNNING", now=T0, current_task="render cam 3", progress_current=3,
                                   progress_total=8, progress_unit="câmeras")
-    again, created2 = emit_heartbeat(st, "S1", "RUNNING", now=T0, current_task="other")
+    again, created2 = emit_heartbeat(st, "S1", "RUNNING", now=T0, current_task="render cam 3", progress_current=3,
+                                     progress_total=8, progress_unit="câmeras")
     assert created and not created2 and again == eid
     ev = st.get(eid)
     assert ev["status"] == "RECORDED" and json.loads(ev["payload"])["current_task"] == "render cam 3"
@@ -57,3 +58,26 @@ def test_latest_heartbeat_per_session_and_garbage_is_skipped(tmp_path):
     got = latest_heartbeats(st)
     assert set(got) == {"S1", "S2"} and got["S1"]["activity_state"] == "WAITING_RESOURCE"
     assert got["S1"]["blocked_reason"] == "gpu.lock"
+
+
+def test_latest_compares_instants_not_strings(tmp_path):
+    st = _store(tmp_path)
+    st.publish("SESSION_HEARTBEAT", "a", "session:S", _rec(session_id="S", ts="2026-12-06T12:00:00Z", activity_state="IDLE"),
+               aggregate_type="session")
+    st.publish("SESSION_HEARTBEAT", "b", "session:S", _rec(session_id="S", ts="2026-12-06T12:00:00.500+00:00",
+                                                         activity_state="RUNNING"), aggregate_type="session")
+    assert latest_heartbeats(st)["S"]["activity_state"] == "RUNNING"
+
+
+def test_different_content_in_the_same_second_is_not_swallowed(tmp_path):
+    st = _store(tmp_path)
+    emit_heartbeat(st, "S", "RUNNING", now=T0)
+    _, created = emit_heartbeat(st, "S", "FAILED", now=T0)
+    assert created and latest_heartbeats(st)["S"]["activity_state"] in {"RUNNING", "FAILED"}
+
+
+@pytest.mark.parametrize("bad", [_rec(activity_state=["RUNNING"]), _rec(goal="x" * 2000), _rec(links=["l"] * 65),
+                                 _rec(resource_claims=[""])])
+def test_hostile_shapes_raise_record_error_not_type_error(bad):
+    with pytest.raises(RecordError):
+        validate_session_heartbeat(bad)
