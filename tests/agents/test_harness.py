@@ -215,7 +215,7 @@ def test_run_finished_carries_manifest_path_and_sha256(task, tmp_path):
     _h().run(task, Scripted([write(FIXED), "ok"]), Limits(), _ctx(tmp_path))
     out = tmp_path / "out" / "r1"
     last = json.loads((out / "events.jsonl").read_text().splitlines()[-1])
-    assert last["type"] == "RUN_FINISHED" and last["schema"] == "agent_event/1.1"
+    assert last["type"] == "RUN_FINISHED" and last["schema"] == "agent_event/1.2"
     assert last["manifest"]["sha256"] == hashlib.sha256((out / "run_manifest.json").read_bytes()).hexdigest()
 
 
