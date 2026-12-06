@@ -61,6 +61,7 @@ EVENT_TYPES = frozenset({
     "EXECUTION_FAILED", "TOKENS_CONSUMED",
     # One governance for Claude Code and Codex, RECORDED
     "AGENT_SESSION_REGISTERED", "TASK_OWNERSHIP_CLAIMED", "TASK_OWNERSHIP_RELEASED",
+    "SESSION_HEARTBEAT",  # session_heartbeat/1.0 (MC-R26), RECORDED, not consumable
 })
 
 CONSUMABLE = frozenset({

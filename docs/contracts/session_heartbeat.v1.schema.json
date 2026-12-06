@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "session_heartbeat/1.0",
+  "description": "What a P2S session says about itself (MISSION-CONTROL-002 MC-R26). Stored as EventStore event SESSION_HEARTBEAT (RECORDED). Absent field = unknown; consumers never guess it. Validation lives in agent_runtime/session_heartbeat.py.",
+  "type": "object",
+  "required": ["schema", "session_id", "ts", "activity_state"],
+  "properties": {
+    "schema": {"const": "session_heartbeat/1.0"},
+    "session_id": {"type": "string", "minLength": 1},
+    "ts": {"type": "string", "description": "ISO 8601 UTC"},
+    "activity_state": {"enum": ["IDLE", "RUNNING", "BACKGROUND_RUNNING", "WAITING_RESOURCE", "WAITING_DEPENDENCY", "RATE_LIMITED", "FAILED", "UNKNOWN", "STALE"]},
+    "name": {"type": "string"}, "goal": {"type": "string"}, "model": {"type": "string"},
+    "current_task": {"type": "string"}, "current_stage": {"type": "string"},
+    "started_at": {"type": "string", "description": "ISO 8601 UTC"},
+    "blocked_reason": {"type": "string"},
+    "progress_current": {"type": "number", "minimum": 0}, "progress_total": {"type": "number", "minimum": 0},
+    "progress_unit": {"type": "string", "description": "required whenever progress_current or progress_total is present"},
+    "agents": {"type": "array", "items": {"type": "string"}},
+    "depends_on": {"type": "array", "items": {"type": "string"}},
+    "links": {"type": "array", "items": {"type": "string"}},
+    "resource_claims": {"type": "array", "items": {"type": "string"}},
+    "parent_run_id": {"type": "string"}, "executor_id": {"type": "string"}
+  },
+  "additionalProperties": true
+}
