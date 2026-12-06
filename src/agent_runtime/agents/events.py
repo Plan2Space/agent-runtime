@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-AGENT_EVENT_SCHEMA = "agent_event/1.1"  # 1.1: optional "manifest" {path, sha256} on RUN_FINISHED
+AGENT_EVENT_SCHEMA = "agent_event/1.2"  # 1.1: optional "manifest"; 1.2: optional correlation/progress (MC-R25)
 BENCHMARK_RESULT_SCHEMA = "benchmark_result/1.0"
 
 EVENT_TYPES = frozenset({"RUN_STARTED", "ATTEMPT_STARTED", "TOOL_CALLED", "TESTS_RAN",
@@ -131,7 +131,47 @@ def validate_agent_event(rec: Mapping[str, Any]) -> Mapping[str, Any]:
         _relative(m["path"], "manifest.path")
         if not _SHA64.match(m["sha256"]):
             raise RecordError("manifest.sha256 must be 64 hex")
+    _check_correlation(rec)
     return rec
+
+
+ACTIVITY_STATES = frozenset({"IDLE", "RUNNING", "BACKGROUND_RUNNING", "WAITING_RESOURCE", "WAITING_DEPENDENCY",
+                             "RATE_LIMITED", "FAILED", "UNKNOWN", "STALE"})
+_ID_FIELDS = ("session_id", "parent_run_id", "executor_id", "provider", "current_stage", "progress_unit",
+              "blocked_reason")
+
+
+def _check_correlation(rec: Mapping[str, Any]) -> None:
+    """1.2 (MISSION-CONTROL-002 MC-R25): optional correlation, progress and resource fields. Absent = unknown."""
+    for k in _ID_FIELDS:
+        if rec.get(k) is not None and (not isinstance(rec[k], str) or not rec[k].strip()):
+            raise RecordError(f"field {k!r} must be a non-empty string or null")
+    state = rec.get("activity_state")
+    if state is not None and state not in ACTIVITY_STATES:
+        raise RecordError(f"unknown activity_state {state!r}")
+    cur, total = rec.get("progress_current"), rec.get("progress_total")
+    for k, v in (("progress_current", cur), ("progress_total", total)):
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
+            raise RecordError(f"field {k!r} must be a number or null")
+    _non_negative(rec, "progress_current", "progress_total")
+    if (cur is not None or total is not None) and not rec.get("progress_unit"):
+        raise RecordError("progress needs progress_unit (no unitless percentage)")
+    if cur is not None and total is not None and cur > total:
+        raise RecordError("progress_current exceeds progress_total")
+    for k in ("started_at", "last_heartbeat_at"):
+        if rec.get(k) is not None:
+            if not isinstance(rec[k], str):
+                raise RecordError(f"field {k!r} must be an ISO 8601 UTC string")
+            _utc_ts(rec[k])
+    claims = rec.get("resource_claims")
+    if claims is not None and (not isinstance(claims, list) or not all(isinstance(c, str) and c for c in claims)):
+        raise RecordError("resource_claims must be a list of non-empty strings")
+    refs = rec.get("artifact_refs")
+    if refs is not None:
+        if not isinstance(refs, list):
+            raise RecordError("artifact_refs must be a list")
+        for i, r in enumerate(refs):
+            _relative(r, f"artifact_refs[{i}]")
 
 
 def validate_benchmark_result(rec: Mapping[str, Any]) -> Mapping[str, Any]:

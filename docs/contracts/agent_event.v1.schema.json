@@ -33,7 +33,21 @@
       }
     },
     "evidence": {"type": "array", "items": {"type": "string"}, "description": "paths relative to the run directory"},
-    "manifest": {"type": ["object", "null"], "description": "1.1+: on RUN_FINISHED, the run manifest (S00-02 C6)", "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}
+    "manifest": {"type": ["object", "null"], "description": "1.1+: on RUN_FINISHED, the run manifest (S00-02 C6)", "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
+    "session_id": {"type": ["string", "null"], "minLength": 1, "description": "1.2+ (MISSION-CONTROL-002 MC-R25): absent = unknown"},
+    "parent_run_id": {"type": ["string", "null"], "minLength": 1, "description": "1.2+"},
+    "executor_id": {"type": ["string", "null"], "minLength": 1, "description": "1.2+"},
+    "provider": {"type": ["string", "null"], "minLength": 1, "description": "1.2+"},
+    "activity_state": {"enum": ["IDLE", "RUNNING", "BACKGROUND_RUNNING", "WAITING_RESOURCE", "WAITING_DEPENDENCY", "RATE_LIMITED", "FAILED", "UNKNOWN", "STALE", null], "description": "1.2+"},
+    "current_stage": {"type": ["string", "null"], "minLength": 1, "description": "1.2+"},
+    "progress_current": {"type": ["number", "null"], "minimum": 0, "description": "1.2+: requires progress_unit; <= progress_total"},
+    "progress_total": {"type": ["number", "null"], "minimum": 0, "description": "1.2+: requires progress_unit"},
+    "progress_unit": {"type": ["string", "null"], "minLength": 1, "description": "1.2+: no unitless percentage"},
+    "started_at": {"type": ["string", "null"], "format": "date-time", "description": "1.2+: UTC"},
+    "last_heartbeat_at": {"type": ["string", "null"], "format": "date-time", "description": "1.2+: UTC"},
+    "blocked_reason": {"type": ["string", "null"], "minLength": 1, "description": "1.2+"},
+    "resource_claims": {"type": ["array", "null"], "items": {"type": "string", "minLength": 1}, "description": "1.2+"},
+    "artifact_refs": {"type": ["array", "null"], "items": {"type": "string"}, "description": "1.2+: paths relative to the run directory"}
   },
   "additionalProperties": true
 }
