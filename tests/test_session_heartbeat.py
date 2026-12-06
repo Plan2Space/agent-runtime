@@ -97,3 +97,23 @@ def test_garbage_payloads_never_break_the_latest_read(tmp_path):
     st.publish("SESSION_HEARTBEAT", "g2", "session:g", _rec(progress_current=10**400, progress_total=10**400,
                                                            progress_unit="x"), aggregate_type="session")
     assert set(latest_heartbeats(st)) == {"S"}
+
+
+def test_deeply_nested_payload_cannot_crash_validate_or_the_latest_read(tmp_path):
+    deep = "[" * 5000 + "]" * 5000
+    with pytest.raises(RecordError):
+        validate_session_heartbeat(_rec(extra=_nest(5000)))
+    st = _store(tmp_path)
+    emit_heartbeat(st, "S", "IDLE", now=T0)
+    with st._tx() as db:                                                   # writer cru no SQLite: payload aninhado
+        db.execute("INSERT INTO events(event_id,event_type,aggregate_type,idempotency_key,job_id,correlation_id,"
+                   "parent_event_id,producer,payload,status,max_attempts,created_at,updated_at,available_at)"
+                   " VALUES('x','SESSION_HEARTBEAT','session','deep','session:d','',NULL,'p',?,'RECORDED',3,0,0,0)", (deep,))
+    assert set(latest_heartbeats(st)) == {"S"}
+
+
+def _nest(n):
+    x = []
+    for _ in range(n):
+        x = [x]
+    return x

@@ -34,13 +34,13 @@ def validate_session_heartbeat(rec: Mapping[str, Any]) -> Mapping[str, Any]:
         raise RecordError("heartbeat must be an object")
     try:
         size = len(json.dumps(rec, sort_keys=True))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise RecordError("heartbeat is not JSON-serialisable") from None
     if size > MAX_BYTES:
         raise RecordError(f"heartbeat larger than {MAX_BYTES} bytes")
     try:
         return _validate(rec)
-    except (OverflowError, AttributeError, TypeError) as exc:                  # hostile shapes surface as RecordError
+    except (OverflowError, AttributeError, TypeError, RecursionError) as exc:                  # hostile shapes surface as RecordError
         raise RecordError(f"malformed heartbeat: {exc.__class__.__name__}") from None
 
 
@@ -89,7 +89,7 @@ def latest_heartbeats(store: EventStore) -> dict[str, dict]:
         try:
             rec = json.loads(ev["payload"])
             validate_session_heartbeat(rec)
-        except (ValueError, TypeError, AttributeError, OverflowError):
+        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
             continue
         cur = best.get(rec["session_id"])
         if cur is None or _ts(rec["ts"]) >= _ts(cur["ts"]):
