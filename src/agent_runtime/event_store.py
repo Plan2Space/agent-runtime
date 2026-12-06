@@ -61,6 +61,7 @@ EVENT_TYPES = frozenset({
     "EXECUTION_FAILED", "TOKENS_CONSUMED",
     # One governance for Claude Code and Codex, RECORDED
     "AGENT_SESSION_REGISTERED", "TASK_OWNERSHIP_CLAIMED", "TASK_OWNERSHIP_RELEASED",
+    "SESSION_HEARTBEAT",  # session_heartbeat/1.0 (MC-R26), RECORDED, not consumable
 })
 
 CONSUMABLE = frozenset({
@@ -536,6 +537,10 @@ class EventStore:
             else:
                 rows = db.execute("SELECT * FROM events ORDER BY id")
             return [dict(r) for r in rows]
+
+    def events_by_type(self, event_type: str) -> list[dict]:
+        with self._conn() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM events WHERE event_type=? ORDER BY id", (event_type,))]
 
     def get(self, event_id: int) -> dict | None:
         with self._conn() as db:

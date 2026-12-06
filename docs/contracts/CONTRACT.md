@@ -114,3 +114,13 @@ Os testes da própria verificação (`tests/install/`) cobrem os casos negativos
 **Pendente.** A prova de rollback (`--rollback-wheel`) exige duas versões publicadas de verdade. Hoje existe uma (0.1.0, ainda não tagueada). Até a segunda existir, a opção só aceita versões diferentes e não há resultado de rollback registrado.
 
 Regra de testes: `tests/contract/` usa somente a superfície listada acima. Ele é o único conjunto que a prova de rollback roda. Recursos de uma versão específica ficam em `tests/` e nunca entram na prova de rollback.
+
+## Heartbeat de sessão (MISSION-CONTROL-002 MC-R26) — fatos no EventStore
+
+`EVENT_TYPES` ganha `SESSION_HEARTBEAT` (adição MINOR; não consumível, status `RECORDED`). Payload `session_heartbeat/1.0`
+(`docs/contracts/session_heartbeat.v1.schema.json`), `job_id` = `session:<id>`. A sessão escreve; a Agent Bar só lê.
+Campo ausente = desconhecido (nunca preenchido por palpite); heartbeat velho é STALE no consumidor. Textos livres e
+`links` são sempre texto puro. Validação em `agent_runtime.session_heartbeat`; leitura do mais novo por sessão em
+`latest_heartbeats` (compara por instante, não por texto).
+Limites: payload até 8 KiB, textos 1024 caracteres, listas 64 itens. Retenção/compactação de heartbeats antigos ainda não existe
+(seguimento conhecido: `latest_heartbeats` lê todos os heartbeats por tipo).
