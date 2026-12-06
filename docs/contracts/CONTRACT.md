@@ -124,3 +124,11 @@ Campo ausente = desconhecido (nunca preenchido por palpite); heartbeat velho é 
 `latest_heartbeats` (compara por instante, não por texto).
 Limites: payload até 8 KiB, textos 1024 caracteres, listas 64 itens. Retenção/compactação de heartbeats antigos ainda não existe
 (seguimento conhecido: `latest_heartbeats` lê todos os heartbeats por tipo).
+
+## Span (MISSION-CONTROL-002 MC-R28/R29/R31/R34) — fatos no EventStore
+
+`EVENT_TYPES` ganha `SPAN` (adição MINOR; `RECORDED`). Payload `span/1.0` (`docs/contracts/span.v1.schema.json`), `job_id` =
+`trace:<id>`. Span aberto não tem `end`; o span concluído é um evento posterior com o mesmo `span_id` e prevalece. Ausente =
+desconhecido (nunca 0); `vray_mode` nunca é adivinhado. `agent_runtime.span.trace_summary` calcula total, processamento, espera em
+fila e espera por lock como UNIÃO de intervalos (tempo simultâneo não é somado) e o caminho crítico (cadeia mais pesada de spans
+sem sobreposição); spans abertos ficam de fora dos números. Limites: 4 KiB, textos 512 caracteres.
