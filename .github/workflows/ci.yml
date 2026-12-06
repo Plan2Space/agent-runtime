@@ -1,3 +1,7 @@
+# GitHub Actions is DISABLED on every Plan2Space repo (owner decision, 2026-12-05). This file is kept only as a
+# documented recipe: the same steps run locally through agent-runtime `local_gate` (status `p2s/local-gate` on the exact
+# SHA). Validation = local tests on the exact SHA + result recorded against that SHA + independent review before merge.
+# No paid CI replacement.
 name: ci
 
 on:

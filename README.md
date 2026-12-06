@@ -32,4 +32,4 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-CI roda os testes em Python 3.11 e 3.12 (`.github/workflows/ci.yml`).
+GitHub Actions está desligado (2026-12-05). Validação = testes locais no SHA exato (Python 3.11 e 3.12) via `scripts/local_gate.py` (publica `p2s/local-gate` no SHA) + revisão independente antes do merge; `.github/workflows/ci.yml` fica só como receita.
