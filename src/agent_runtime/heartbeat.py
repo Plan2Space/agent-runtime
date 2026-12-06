@@ -15,7 +15,9 @@ Exit codes: 0 written or throttled, 2 bad arguments / no store configured, 3 the
 from __future__ import annotations
 
 import argparse
+import math
 import os
+import sqlite3
 import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -26,8 +28,7 @@ from agent_runtime.session_heartbeat import emit_heartbeat, latest_heartbeats
 
 STATES = {"running": "RUNNING", "waiting": "WAITING_DEPENDENCY", "resource": "WAITING_RESOURCE", "done": "IDLE",
           "failed": "FAILED"}
-_IDENTITY = ("activity_state", "current_task", "current_stage", "progress_current", "progress_total", "progress_unit",
-             "blocked_reason", "name", "goal", "model", "agents")
+STALE_RUN_S = 6 * 3600     # a previous beat older than this is a dead run: a new one starts a new started_at
 
 
 def _parse_progress(text: str | None) -> tuple[float | None, float | None]:
@@ -36,7 +37,9 @@ def _parse_progress(text: str | None) -> tuple[float | None, float | None]:
     try:
         cur, tot = (float(x) for x in text.split("/", 1))
     except ValueError:
-        raise SystemExit("--progress must be n/N (numbers)") from None
+        raise ValueError("--progress must be n/N (numbers)") from None
+    if not (math.isfinite(cur) and math.isfinite(tot)):
+        raise ValueError("--progress must be finite numbers")
     return (int(cur) if cur == int(cur) else cur), (int(tot) if tot == int(tot) else tot)
 
 
@@ -50,6 +53,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--progress", help="n/N (needs --unit)")
     ap.add_argument("--unit", help="unit of --progress, e.g. cameras")
     ap.add_argument("--db", help="EventStore path (default: $EVENT_STORE_DB_PATH)")
+    ap.add_argument("--create-db", action="store_true", help="allow creating the EventStore file (default: refuse)")
+    ap.add_argument("--stale-s", type=float, default=STALE_RUN_S, help="previous beat older than this starts a new run")
     ap.add_argument("--throttle-s", type=float, default=10.0, help="skip an identical heartbeat younger than this")
     return ap
 
@@ -60,26 +65,38 @@ def run(argv: Sequence[str] | None = None, *, now: datetime | None = None, out=s
     if not db:
         print("no EventStore: set EVENT_STORE_DB_PATH or pass --db", file=sys.stderr)
         return 2
-    cur, tot = _parse_progress(a.progress)
+    try:
+        cur, tot = _parse_progress(a.progress)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not a.create_db and not os.path.isfile(db):
+        print(f"EventStore not found: {db} (pass --create-db to create it)", file=sys.stderr)
+        return 2
     t = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     state = STATES[a.state]
     agents = [x.strip() for x in a.agents.split(",") if x.strip()] if a.agents else None
     fields = dict(current_task=a.task, current_stage=a.stage, goal=a.goal, name=a.name, model=a.model,
                   blocked_reason=a.blocked_reason, agents=agents, progress_current=cur, progress_total=tot,
                   progress_unit=a.unit)
-    store = EventStore(db)
-    prev = latest_heartbeats(store).get(a.session)
+    try:
+        store = EventStore(db)
+        prev = latest_heartbeats(store).get(a.session)
+    except sqlite3.Error as exc:
+        print(f"EventStore unusable: {exc}", file=sys.stderr)
+        return 2
+    age = None
+    if prev is not None:
+        age = (t - datetime.fromisoformat(prev["ts"].replace("Z", "+00:00"))).total_seconds()
     started = None
     if state not in ("IDLE", "FAILED"):
-        if prev and prev.get("activity_state") not in ("IDLE", "FAILED") and prev.get("started_at"):
+        if (prev and prev.get("activity_state") not in ("IDLE", "FAILED", "UNKNOWN") and prev.get("started_at")
+                and age is not None and age <= a.stale_s):
             started = prev["started_at"]                                           # same run: keep the original start
         else:
             started = t.isoformat().replace("+00:00", "Z")
     if prev is not None:
-        same = prev.get("activity_state") == state and all(
-            prev.get(k) == v for k, v in fields.items() if v is not None) and not any(
-            prev.get(k) is not None and fields[k] is None for k in ("current_task", "current_stage", "progress_current"))
-        age = (t - datetime.fromisoformat(prev["ts"].replace("Z", "+00:00"))).total_seconds()
+        same = prev.get("activity_state") == state and all(prev.get(k) == v for k, v in fields.items())
         if same and 0 <= age < a.throttle_s:
             print(f"throttled: identical heartbeat {age:.0f}s ago", file=out)
             return 0

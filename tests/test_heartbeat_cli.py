@@ -11,7 +11,7 @@ T0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
 
 def _run(tmp_path, args, at=T0):
     out = io.StringIO()
-    code = H.run(["--db", str(tmp_path / "e.db"), *args], now=at, out=out)
+    code = H.run(["--db", str(tmp_path / "e.db"), "--create-db", *args], now=at, out=out)
     return code, out.getvalue()
 
 
@@ -66,5 +66,38 @@ def test_no_store_configured_is_an_error_not_a_silent_file(tmp_path, monkeypatch
 
 def test_db_defaults_to_the_environment_variable(tmp_path, monkeypatch):
     monkeypatch.setenv("EVENT_STORE_DB_PATH", str(tmp_path / "e.db"))
-    assert H.run(["--session", "S9", "--state", "failed"], now=T0, out=io.StringIO()) == 0
+    assert H.run(["--create-db", "--session", "S9", "--state", "failed"], now=T0, out=io.StringIO()) == 0
     assert _hb(tmp_path, "S9")["activity_state"] == "FAILED"
+
+
+def test_dropping_a_field_is_not_throttled_as_identical(tmp_path):
+    _run(tmp_path, ["--session", "S1", "--state", "running", "--model", "X", "--agents", "Claude"], T0)
+    code, msg = _run(tmp_path, ["--session", "S1", "--state", "running"], T0 + timedelta(seconds=2))
+    assert code == 0 and "throttled" not in msg and "model" not in _hb(tmp_path)
+
+
+def test_changed_model_is_written_inside_the_throttle_window(tmp_path):
+    _run(tmp_path, ["--session", "S1", "--state", "running", "--model", "X"], T0)
+    _, msg = _run(tmp_path, ["--session", "S1", "--state", "running", "--model", "Y"], T0 + timedelta(seconds=2))
+    assert "throttled" not in msg and _hb(tmp_path)["model"] == "Y"
+
+
+def test_stale_previous_run_does_not_donate_its_started_at(tmp_path):
+    _run(tmp_path, ["--session", "S1", "--state", "running"], T0)
+    later = T0 + timedelta(days=3)
+    _run(tmp_path, ["--session", "S1", "--state", "running"], later)
+    assert _hb(tmp_path)["started_at"] == "2026-12-09T12:00:00Z"
+
+
+def test_bad_progress_exits_2(tmp_path):
+    for bad in ("x", "inf/3", "nan/3", "1"):
+        code, _ = _run(tmp_path, ["--session", "S1", "--state", "running", "--progress", bad, "--unit", "u"])
+        assert code == 2, bad
+
+
+def test_missing_store_is_refused_without_create_db(tmp_path):
+    code = H.run(["--db", str(tmp_path / "nope.db"), "--session", "S1", "--state", "running"], now=T0, out=io.StringIO())
+    assert code == 2 and not (tmp_path / "nope.db").exists()
+    code = H.run(["--db", str(tmp_path / "no" / "dir" / "x.db"), "--create-db", "--session", "S1", "--state", "running"],
+                 now=T0, out=io.StringIO())
+    assert code == 2
