@@ -132,3 +132,6 @@ Limites: payload até 8 KiB, textos 1024 caracteres, listas 64 itens. Retenção
 desconhecido (nunca 0); `vray_mode` nunca é adivinhado. `agent_runtime.span.trace_summary` calcula total, processamento, espera em
 fila e espera por lock como UNIÃO de intervalos (tempo simultâneo não é somado) e o caminho crítico (cadeia mais pesada de spans
 sem sobreposição); spans abertos ficam de fora dos números. Limites: 4 KiB, textos 512 caracteres.
+Entre duas versões concluídas do mesmo `span_id` vale a mais recente (id do evento). `parent_span_id` é informativo: o resumo não
+o usa e o validador só recusa o span que é pai de si mesmo (ciclos maiores não são detectados). Categoria sem nenhum span concluído
+é `null` no resumo, nunca 0.

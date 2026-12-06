@@ -83,8 +83,12 @@ def emit_span(store: EventStore, trace_id: str, span_id: str, name: str, start: 
     """Record a span (open when ``end`` is None; the finished span is a later event with the same span_id).
     Idempotent per (trace, span, open|closed)."""
     def iso(d: datetime) -> str:
+        if d.tzinfo is None:
+            raise RecordError("span times must be timezone-aware")
         return d.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
+    if end is None and outcome is not None:
+        raise RecordError("an open span has no outcome yet")
     rec = {"schema": SPAN_SCHEMA, "trace_id": trace_id, "span_id": span_id, "name": name, "start": iso(start),
            **({"end": iso(end), "outcome": outcome} if end is not None else {}),
            **{k: v for k, v in fields.items() if v is not None}}
@@ -107,7 +111,7 @@ def spans_for_trace(store: EventStore, trace_id: str) -> list[dict]:
         if rec["trace_id"] != trace_id:
             continue
         cur = best.get(rec["span_id"])
-        if cur is None or (cur.get("end") is None and rec.get("end") is not None):
+        if cur is None or rec.get("end") is not None:          # closed wins over open; between closed versions the LATEST event wins
             best[rec["span_id"]] = rec
     return sorted(best.values(), key=lambda r: (_ts(r["start"]), r["span_id"]))
 
@@ -122,6 +126,10 @@ def _union_seconds(intervals: list[tuple[float, float]]) -> float:
             total += e - cur_end
             cur_end = e
     return total
+
+
+def _measure(intervals: list[tuple[float, float]]) -> float | None:
+    return _union_seconds(intervals) if intervals else None                 # nothing of this kind was measured: unknown, not 0
 
 
 def trace_summary(spans: list[Mapping[str, Any]]) -> dict[str, Any]:
@@ -159,6 +167,6 @@ def trace_summary(spans: list[Mapping[str, Any]]) -> dict[str, Any]:
             i -= 1
     path.reverse()
     return {"total_s": max(b for _s, _a, b in iv) - min(a for _s, a, _b in iv),
-            "processing_s": _union_seconds(by_cat["processing"]), "queue_wait_s": _union_seconds(by_cat["queue_wait"]),
-            "lock_wait_s": _union_seconds(by_cat["lock_wait"]),
+            "processing_s": _measure(by_cat["processing"]), "queue_wait_s": _measure(by_cat["queue_wait"]),
+            "lock_wait_s": _measure(by_cat["lock_wait"]),
             "critical_path": path, "critical_path_s": best[-1], "open_spans": open_ids}

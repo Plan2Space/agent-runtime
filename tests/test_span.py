@@ -76,3 +76,20 @@ def test_nothing_finished_is_unknown_not_zero():
 def test_open_spans_are_listed_and_excluded_from_the_numbers():
     s = trace_summary([_done("a", 0, 10), _rec(span_id="live", start="2026-12-06T12:00:20Z")])
     assert s["total_s"] == 10 and s["open_spans"] == ["live"]
+
+
+def test_category_with_no_spans_is_unknown_not_zero():
+    s = trace_summary([_done("a", 0, 10)])
+    assert s["processing_s"] == 10 and s["queue_wait_s"] is None and s["lock_wait_s"] is None
+    assert trace_summary([_done("w", 0, 4, category="queue_wait")])["processing_s"] is None
+
+
+def test_latest_closed_version_wins_and_bad_emits_are_refused(tmp_path):
+    st = EventStore(tmp_path / "e.db")
+    emit_span(st, "t1", "s1", "r", at(0), end=at(5), outcome="FAILED")
+    emit_span(st, "t1", "s1", "r", at(0), end=at(8), outcome="OK")
+    assert spans_for_trace(st, "t1")[0]["outcome"] == "OK"
+    with pytest.raises(RecordError):
+        emit_span(st, "t1", "s2", "r", datetime(2026, 12, 6, 12, 0, 0))              # naive time
+    with pytest.raises(RecordError):
+        emit_span(st, "t1", "s3", "r", at(0), outcome="OK")                           # outcome without end
