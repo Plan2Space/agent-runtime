@@ -136,6 +136,16 @@ Entre duas versões concluídas do mesmo `span_id` vale a mais recente (id do ev
 o usa e o validador só recusa o span que é pai de si mesmo (ciclos maiores não são detectados). Categoria sem nenhum span concluído
 é `null` no resumo, nunca 0.
 
+### Fila da GPU: `peek()` e span `gpu_queue_wait` (MC-15, produtor do árbitro)
+
+`GpuArbiter.peek()` é SOMENTE LEITURA: abre o arquivo do árbitro com `mode=ro`, sem trava de escrita, sem `_enter`, sem leitura de
+telemetria e sem tocar política; devolve `{available, gpu_uuid, lease, hold, waiters[{owner, workload, reason, queued_s}],
+oom_cool_off}`. A garantia de não criar arquivo vale no modo de diário de rollback que o árbitro usa (ele nunca liga WAL). Arquivo ilegível = `available: false` com o motivo (nunca fila vazia por omissão); carimbo do futuro = `queued_s: null`.
+Quando quem esperava finalmente recebe a GPU, o árbitro emite `GPU_QUEUE_WAIT_ENDED {owner, workload, waited_s}` (espera MEDIDA no
+relógio monotônico do árbitro). `agent_runtime.gpu.queue_spans.QueueSpanSink` grava um `span/1.0` concluído (`category: queue_wait`,
+`resource: gpu`, `name: gpu_queue_wait`, `session_id` = dono, trace `gpu:<dono>` por padrão) no EventStore existente. Falha ao gravar
+nunca quebra a admissão: engole e avisa uma vez. Nada disso muda admissão, exclusão mútua, temperatura ou memória.
+
 ### Emissor de heartbeat (sessão → EventStore): `python -m agent_runtime.heartbeat`
 
 Uma chamada = um heartbeat no EventStore existente (`EVENT_STORE_DB_PATH` ou `--db`); sem daemon, sem segundo banco. Briefs de
