@@ -20,3 +20,9 @@ uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 `tests/conftest.py` aborta a sessão (código 4) se um subprocesso limpo não importar `agent_runtime`
 deste checkout; não corrija com `PYTHONPATH` manual. Em worktrees, aponte `TMP`/`TEMP` para o disco E:.
 Uma suíte por vez (os testes de instalação levam ~13 min).
+
+A instalação precisa ser **editável** (`-e`): uma wheel em site-packages também é recusada pela guarda, porque os
+subprocessos testariam o pacote instalado e não o checkout. Se `agent_runtime` não estiver instalado (passo
+`tests/install` do CI), a guarda não aborta.
+
+No Linux/macOS use `.venv/bin/python` no lugar de `.venv/Scripts/python.exe`.
