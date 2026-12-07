@@ -654,7 +654,8 @@ class GpuArbiter:
         """READ-ONLY look at who holds the GPU and who waits, for dashboards (MC-15). It opens the file with ``mode=ro``: no write
         lock, no ``_enter`` housekeeping, no telemetry read, no policy change. It can never admit, refuse, release or expire
         anything, so it cannot compete with a job for the GPU. Anything unreadable is ``available: False`` with the reason
-        (never an empty queue by omission). Ages come from the arbiter clock; a stamp from the future is reported as ``None``."""
+        (never an empty queue by omission). Ages come from the arbiter clock; a stamp from the future is reported as ``None``.
+        The "creates no file" guarantee assumes the rollback-journal mode this arbiter uses (it never sets WAL)."""
         try:
             con = sqlite3.connect(f"{Path(self._path).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
         except sqlite3.Error as exc:

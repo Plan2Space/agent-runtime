@@ -4,6 +4,8 @@ Plug it into the arbiter: ``GpuArbiter(..., on_event=QueueSpanSink(store))`` (or
 gets the GPU, the arbiter reports ``GPU_QUEUE_WAIT_ENDED`` with the wait it MEASURED on its monotonic clock; this sink writes one
 closed span (``category: queue_wait``, ``resource: gpu``) ending now and starting ``waited_s`` earlier.
 
+Two grants for the same owner and workload in the same second share a ``span_id`` (the later one wins); acceptable for a metric.
+
 Safety: observation only. It never touches admission, the lease or the GPU, and a failure to record NEVER breaks the job: it is
 swallowed and warned about once.
 """

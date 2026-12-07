@@ -102,9 +102,22 @@ def test_a_failing_store_never_breaks_admission_and_warns_once(tmp_path, caplog)
         a = arb.request("a", "w", 4000.0, 222, peak_proven=True)
         arb.release(a.lease)
         b = arb.request("b", "w", 4000.0, 333, peak_proven=True)
-    assert a.granted
+    assert a.granted and isinstance(b.granted, bool)                       # the arbiter answered both; recording failed silently
     assert sum("gpu queue span not recorded" in r.message for r in caplog.records) == 1
-    assert b is not None
+
+
+def test_an_oversized_owner_is_not_recorded_but_admission_still_works(tmp_path, caplog):
+    store = EventStore(tmp_path / "events.sqlite")
+    arb, _, clock = _world(tmp_path, QueueSpanSink(store))
+    owner = "S" * 600
+    arb.set_profile(Profile.GAMING)
+    arb.request(owner, "w", 4000.0, 222, peak_proven=True)
+    clock.advance(3)
+    arb.set_profile(Profile.ECO)
+    with caplog.at_level(logging.WARNING):
+        assert arb.request(owner, "w", 4000.0, 222, peak_proven=True).granted
+    assert sum("gpu queue span not recorded" in r.message for r in caplog.records) == 1
+    assert spans_for_trace(store, f"gpu:{owner}") == []
 
 
 def test_chained_isolates_observers_from_each_others_failures():
