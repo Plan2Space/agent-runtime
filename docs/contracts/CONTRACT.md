@@ -146,6 +146,15 @@ relógio monotônico do árbitro). `agent_runtime.gpu.queue_spans.QueueSpanSink`
 `resource: gpu`, `name: gpu_queue_wait`, `session_id` = dono, trace `gpu:<dono>` por padrão) no EventStore existente. Falha ao gravar
 nunca quebra a admissão: engole e avisa uma vez. Nada disso muda admissão, exclusão mútua, temperatura ou memória.
 
+### Span de tentativa local (`local_job`, MC-13, produtor `run_local_job`)
+
+`run_local_job(..., store=, trace_id=, session_id=, parent_span_id=)` grava UM `span/1.0` concluído por tentativa de executor local:
+`name: local_job`, `span_id: local_job:<task_id>-a<n>` (único por tentativa), `category: processing`, `resource: ollama` (cpu para
+determinístico), `model`, `executor_id`, `session_id`, `trace_id` (padrão `task:<task_id>`), `outcome` OK/FAILED/CANCELLED. A duração é
+RELÓGIO DE PAREDE em volta da chamada do executor (carga do modelo + inferência + trabalho do executor): a inferência isolada não é
+separável nesta fronteira e nunca é afirmada; quando o contrato `p2s.local_outcome` expuser o tempo de inferência, vira span filho.
+Sem `store` nada muda. Falha ao gravar nunca quebra o job: engole e avisa uma vez.
+
 ### Emissor de heartbeat (sessão → EventStore): `python -m agent_runtime.heartbeat`
 
 Uma chamada = um heartbeat no EventStore existente (`EVENT_STORE_DB_PATH` ou `--db`); sem daemon, sem segundo banco. Briefs de
