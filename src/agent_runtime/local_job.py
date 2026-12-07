@@ -16,8 +16,9 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .event_store import EventStore
@@ -100,13 +101,16 @@ def run_local_job(candidate: Candidate, feedback: dict | None, *, task_id: str, 
                   runner: Callable[[list[str], Path, Path], int] = _subprocess_runner,
                   python: str = sys.executable, store: EventStore | None = None, trace_id: str | None = None,
                   session_id: str | None = None, parent_span_id: str | None = None,
-                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> AttemptOutcome:
-    """Run one attempt. With ``store`` (and a trace) the attempt is also recorded as a measured span; without, nothing changes."""
+                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                  monotonic: Callable[[], float] = time.monotonic) -> AttemptOutcome:
+    """Run one attempt. With ``store`` (and a trace) the attempt is also recorded as a measured span; without, nothing changes.
+    The span starts at ``clock()`` and lasts the MONOTONIC elapsed time, so a wall-clock jump cannot invert or drop it."""
     if store is None:
         return _run(candidate, feedback, task_id, task_type, inputs, sha40, attempt, work_dir, runner, python)[0]
-    start = clock()
+    start, t0 = clock(), monotonic()
     outcome, job = _run(candidate, feedback, task_id, task_type, inputs, sha40, attempt, work_dir, runner, python)
-    _record_attempt_span(store, trace_id or f"task:{task_id}", job, candidate, start, clock(), outcome, session_id, parent_span_id)
+    end = start + timedelta(seconds=max(0.0, monotonic() - t0))
+    _record_attempt_span(store, trace_id or f"task:{task_id}", job, candidate, start, end, outcome, session_id, parent_span_id)
     return outcome
 
 

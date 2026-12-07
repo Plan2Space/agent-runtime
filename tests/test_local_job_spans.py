@@ -17,12 +17,12 @@ LOCAL = Candidate("ollama:llama3.1:8b@46e0c10c", "local", "LOCAL_PROVEN", "proof
 T0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
 
 
-class Clock:
+class Mono:
     def __init__(self):
-        self.now = T0
+        self.t = 100.0
 
     def __call__(self):
-        t, self.now = self.now, self.now + timedelta(seconds=7)
+        t, self.t = self.t, self.t + 7.0
         return t
 
 
@@ -41,7 +41,7 @@ def _runner(status="SUCCEEDED"):
 
 def _go(tmp_path, store, **kw):
     return run_local_job(LOCAL, None, task_id="t1", task_type="build", inputs={"fixture_ref": "r"}, sha40=SHA, attempt=1,
-                         work_dir=tmp_path, runner=kw.pop("runner", _runner()), store=store, clock=Clock(), **kw)
+                         work_dir=tmp_path, runner=kw.pop("runner", _runner()), store=store, clock=lambda: T0, monotonic=Mono(), **kw)
 
 
 def test_a_successful_attempt_is_recorded_with_its_measured_duration(tmp_path):
@@ -64,7 +64,7 @@ def test_each_attempt_has_its_own_span_id(tmp_path):
     store = EventStore(tmp_path / "e.sqlite")
     for n in (1, 2):
         run_local_job(LOCAL, None, task_id="t1", task_type="build", inputs={"fixture_ref": "r"}, sha40=SHA, attempt=n,
-                      work_dir=tmp_path, runner=_runner(), store=store, trace_id="tr", clock=Clock())
+                      work_dir=tmp_path, runner=_runner(), store=store, trace_id="tr", clock=lambda: T0, monotonic=Mono())
     assert [s["span_id"] for s in spans_for_trace(store, "tr")] == ["local_job:t1-a1", "local_job:t1-a2"]
 
 
