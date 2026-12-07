@@ -445,7 +445,11 @@ class GpuArbiter:
         db.execute("INSERT INTO gpu_lease(gpu_uuid,owner,token,workload,vram_mib,used_at_grant_mib,pid,granted_ns,expires_ns,pid_start) "
                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (gpu, owner, token, workload, vram_mib, sample.vram_used_mib, pid, now, lease.expires_ns, started))
+        waiter = db.execute("SELECT since_ns FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload)).fetchone()
         db.execute("DELETE FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload))
+        if waiter is not None and now >= waiter["since_ns"]:          # a waiter that finally got the GPU: the wait was MEASURED (monotonic)
+            events.append(("GPU_QUEUE_WAIT_ENDED", {"gpu": gpu, "owner": owner, "workload": workload,
+                                                    "waited_s": (now - waiter["since_ns"]) / NS_PER_S}))
         events.append(("GPU_LEASE_GRANTED", {"gpu": gpu, "owner": owner, "workload": workload, "token": token, "vram_mib": vram_mib,
                                              "profile": profile.value, "temp_c": sample.temp_c,
                                              "isolated_benchmark": bool(isolated and not peak_proven)}))
@@ -645,6 +649,40 @@ class GpuArbiter:
             self._save_policy(db, now, current_boot)
             events.append(("GPU_THERMAL_LATCH_RESET", {}))
         self._emit(events)
+
+    def peek(self) -> dict:
+        """READ-ONLY look at who holds the GPU and who waits, for dashboards (MC-15). It opens the file with ``mode=ro``: no write
+        lock, no ``_enter`` housekeeping, no telemetry read, no policy change. It can never admit, refuse, release or expire
+        anything, so it cannot compete with a job for the GPU. Anything unreadable is ``available: False`` with the reason
+        (never an empty queue by omission). Ages come from the arbiter clock; a stamp from the future is reported as ``None``."""
+        try:
+            con = sqlite3.connect(f"{Path(self._path).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        except sqlite3.Error as exc:
+            return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only=ON")
+            now = self._clock()
+
+            def age(stamp_ns):
+                return None if stamp_ns is None or stamp_ns > now else (now - stamp_ns) / NS_PER_S
+
+            gpu = con.execute("SELECT value FROM gpu_state WHERE key='gpu_uuid'").fetchone()
+            lease = con.execute("SELECT * FROM gpu_lease LIMIT 1").fetchone()
+            hold = con.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
+            waiters = [{"owner": r["owner"], "workload": r["workload"], "reason": r["reason"], "queued_s": age(r["since_ns"])}
+                       for r in con.execute("SELECT owner,workload,reason,since_ns FROM gpu_waiters ORDER BY since_ns")]
+            oom = [{"workload": r["workload"], "count": r["count"], "cool_off_s": max(0.0, (r["until_ns"] - now) / NS_PER_S)}
+                   for r in con.execute("SELECT workload,count,until_ns FROM gpu_oom WHERE until_ns>?", (now,))]
+            return {"available": True, "gpu_uuid": gpu["value"] if gpu else None,
+                    "lease": None if lease is None else {"owner": lease["owner"], "workload": lease["workload"], "vram_mib": lease["vram_mib"],
+                                                        "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"])},
+                    "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "held_s": age(hold["since_ns"])},
+                    "waiters": waiters, "oom_cool_off": oom}
+        except sqlite3.Error as exc:
+            return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
+        finally:
+            con.close()
 
     def status(self) -> dict:
         """Everything the UI shows, read from here so the UI keeps no policy of its own (GPU-R12)."""
