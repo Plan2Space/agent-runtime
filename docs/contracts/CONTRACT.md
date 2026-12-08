@@ -149,11 +149,21 @@ nunca quebra a admissão: engole e avisa uma vez. Nada disso muda admissão, exc
 ### Span de tentativa local (`local_job`, MC-13, produtor `run_local_job`)
 
 `run_local_job(..., store=, trace_id=, session_id=, parent_span_id=)` grava UM `span/1.0` concluído por tentativa de executor local:
-`name: local_job`, `span_id: local_job:<task_id>-a<n>` (único por tentativa), `category: processing`, `resource: ollama` (cpu para
-determinístico), `model`, `executor_id`, `session_id`, `trace_id` (padrão `task:<task_id>`), `outcome` OK (SUCCEEDED) / CANCELLED / FAILED (qualquer outro status: TIMEOUT, TOOL_ERROR, REFUSED; o status original fica em `detail`). Início = relógio de parede; duração = delta MONOTÔNICO (um salto do relógio não inverte nem derruba o span). A duração é
+`name: local_job`, `span_id: local_job:<task_id>-a<n>` (único por tentativa), `category: processing`, `resource` (ver abaixo), `model`, `executor_id`, `session_id`, `trace_id` (padrão `task:<task_id>`), `outcome` OK (SUCCEEDED) / CANCELLED / FAILED (qualquer outro status: TIMEOUT, TOOL_ERROR, REFUSED; o status original fica em `detail`). Início = relógio de parede; duração = delta MONOTÔNICO (um salto do relógio não inverte nem derruba o span). A duração é
 RELÓGIO DE PAREDE em volta da chamada do executor (carga do modelo + inferência + trabalho do executor): a inferência isolada não é
 separável nesta fronteira e nunca é afirmada; quando o contrato `p2s.local_outcome` expuser o tempo de inferência, vira span filho.
 Sem `store` nada muda. Falha ao gravar nunca quebra o job: engole e avisa uma vez.
+
+`resource` vem do documento do job que o executor recebeu, nunca do tipo do candidato: para executor `local` é o `adapter` do job
+(`ollama`, o único do `p2s.local_job.v1`); para `deterministic` é `cpu`. Job local sem `adapter` = span sem `resource` (ausente =
+desconhecido). É o recurso que o job nomeia: o que o executor de fato usou durante a tentativa (uma tentativa REFUSED pode nem ter
+carregado o modelo) o `p2s.local_outcome.v1` não informa, e o span não afirma.
+
+Chamada que lança exceção em vez de responder também deixa o span (agent-runtime #109): `outcome` FAILED e `detail`
+`<task_type> attempt <n> RAISED <Classe>` (só o nome da classe, nunca a mensagem). Interrupção (`KeyboardInterrupt`, `SystemExit`)
+sai CANCELLED, com `INTERRUPTED <Classe>`. A duração vai até o instante da exceção, e a exceção segue para o chamador sem mudança.
+Job recusado antes de chamar o executor (`build_job` com `ValueError`) não é tentativa e não deixa span. Mudança compatível: nenhum
+campo novo; a diferença observável é o span que antes não existia quando a chamada lançava exceção.
 
 ### Emissor de heartbeat (sessão → EventStore): `python -m agent_runtime.heartbeat`
 
