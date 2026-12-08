@@ -91,7 +91,7 @@ def test_r3_f4_long_lone_surrogate_in_harness_is_infra_failure(tmp_path):
 @pytest.mark.parametrize("line", [
     '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + "1" * 5000 + "}}",   # ValueError, not JSONDecodeError
     '{"jsonrpc":"2.0","id":1,"method":"ping","params":' + "[" * 200000 + "]" * 200000 + "}",  # RecursionError
-])
+], ids=["value-error", "recursion-error"])  # the default id is the 400 kB line: PYTEST_CURRENT_TEST overflows the Windows env (#102)
 def test_r3_f4_mcp_server_dies_on_a_parse_error_that_is_not_jsondecodeerror(tmp_path, line):
     pol = tmp_path / "policy.json"
     pol.write_text(json.dumps(ToolPolicy(enabled=frozenset({"list_files"})).to_dict()), encoding="utf-8")
