@@ -141,6 +141,12 @@ o usa e o validador só recusa o span que é pai de si mesmo (ciclos maiores nã
 `GpuArbiter.peek()` é SOMENTE LEITURA: abre o arquivo do árbitro com `mode=ro`, sem trava de escrita, sem `_enter`, sem leitura de
 telemetria e sem tocar política; devolve `{available, gpu_uuid, lease, hold, waiters[{owner, workload, reason, queued_s}],
 oom_cool_off}`. A garantia de não criar arquivo vale no modo de diário de rollback que o árbitro usa (ele nunca liga WAL). Arquivo ilegível = `available: false` com o motivo (nunca fila vazia por omissão); carimbo do futuro = `queued_s: null`.
+`lease` é `null` ou `{owner, workload, vram_mib, pid, token, held_s, expires_in_s, expired}` (os dois últimos são adição MINOR).
+`expires_in_s` é o tempo que falta pelo relógio do árbitro, o mesmo número de `status()`, e fica NEGATIVO depois do prazo (há
+quanto tempo venceu). `expired` é o teste do próprio árbitro (`agora >= expires_ns`, o de `validate` e `request`): quem exibe não
+refaz a conta. Lease vencida NÃO é GPU livre: o `peek()` não limpa nada, a linha continua no arquivo, e o árbitro não reaproveita a
+GPU por expiração (GPU-R14); só uma chamada que escreve reconcilia o dono. Limite conhecido: o `peek()` não confere a identidade de
+boot, então carimbos gravados antes de um reboot são comparados com um relógio que recomeçou e não são confiáveis.
 Quando quem esperava finalmente recebe a GPU, o árbitro emite `GPU_QUEUE_WAIT_ENDED {owner, workload, waited_s}` (espera MEDIDA no
 relógio monotônico do árbitro). `agent_runtime.gpu.queue_spans.QueueSpanSink` grava um `span/1.0` concluído (`category: queue_wait`,
 `resource: gpu`, `name: gpu_queue_wait`, `session_id` = dono, trace `gpu:<dono>` por padrão) no EventStore existente. Falha ao gravar
