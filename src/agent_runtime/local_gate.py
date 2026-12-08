@@ -234,13 +234,23 @@ def _git(cwd: Path, *a: str, env: dict[str, str] | None = None, check: bool = Tr
                           errors="replace").stdout
 
 
+def clone_dir(root: Path, name: str) -> Path:
+    """The repo's clone: <root>/apps/<name> (benchmark host layout) or <root>/<name> (clones side by side).
+
+    Refuses when neither is a git checkout, so a wrong --root never gates some other folder."""
+    for c in (root / "apps" / name, root / name):
+        if (c / ".git").exists():
+            return c
+    raise FileNotFoundError(f"no clone of {name} under {root} (looked in apps/{name} and {name})")
+
+
 def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
              token: Callable[[], str] | None = None) -> dict[str, Any]:
     name, sha = pr["repo"].split("/")[1], pr["sha"]
     if not SHA40.match(sha):
         raise ValueError(f"not a full sha: {sha!r}")
     RECIPES[name]                                               # unknown repo: refuse before touching anything
-    clone, home = root / "apps" / name, root / "data" / "runs" / "p2s-local-gate"
+    clone, home = clone_dir(root, name), root / "data" / "runs" / "p2s-local-gate"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out = home / name / f"{sha}-{stamp}"
     tmp = home / "t" / f"{name[:4]}{sha[:8]}-{os.getpid()}"     # short: Windows path limit

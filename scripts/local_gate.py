@@ -2,6 +2,8 @@
 
     python scripts/local_gate.py --root E:/Claude --repo Plan2Space/evidence --pr 54 [--publish]
 
+The clone is <root>/apps/<repo> or, when that does not exist, <root>/<repo> (clones side by side).
+
 Writes report.json, report.md, diff.patch and logs under <root>/data/runs/p2s-local-gate/<repo>/<sha>-<time>/.
 Exit code: 0 PASS, 1 FAIL, 2 INCOMPLETE (missing tool, tree changed), 3 --publish asked and the status was not published.
 """

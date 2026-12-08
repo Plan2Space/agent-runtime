@@ -243,3 +243,27 @@ def test_gate_does_not_pass(ws, monkeypatch, cmd, expected):
     root, pr = ws
     monkeypatch.setitem(lg.RECIPES, "toy", lambda c: [lg.Step("t", cmd)])
     assert lg.run_gate(pr, root)["verdict"] == expected
+
+
+def test_clone_side_by_side_is_found_and_apps_wins(tmp_path):
+    (tmp_path / "toy" / ".git").mkdir(parents=True)
+    assert lg.clone_dir(tmp_path, "toy") == tmp_path / "toy"
+    (tmp_path / "apps" / "toy" / ".git").mkdir(parents=True)
+    assert lg.clone_dir(tmp_path, "toy") == tmp_path / "apps" / "toy"
+
+
+def test_root_without_a_clone_is_refused_before_anything_is_created(tmp_path):
+    (tmp_path / "toy").mkdir()                                   # a folder, not a checkout
+    with pytest.raises(FileNotFoundError):
+        lg.clone_dir(tmp_path, "toy")
+    pr = {"repo": "Plan2Space/agent-runtime", "number": 1, "sha": SHA, "base": "main", "body": ""}
+    with pytest.raises(FileNotFoundError):
+        lg.run_gate(pr, tmp_path)
+    assert not (tmp_path / "data").exists()
+
+
+def test_gate_runs_on_clones_side_by_side(ws):
+    root, pr = ws
+    (root / "apps" / "toy").rename(root / "toy")
+    (root / "apps").rmdir()
+    assert lg.run_gate(pr, root)["verdict"] == "PASS"
