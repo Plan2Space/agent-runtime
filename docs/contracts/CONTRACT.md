@@ -147,6 +147,15 @@ quanto tempo venceu). `expired` é o teste do próprio árbitro (`agora >= expir
 refaz a conta. Lease vencida NÃO é GPU livre: o `peek()` não limpa nada, a linha continua no arquivo, e o árbitro não reaproveita a
 GPU por expiração (GPU-R14); só uma chamada que escreve reconcilia o dono. Limite conhecido: o `peek()` não confere a identidade de
 boot, então carimbos gravados antes de um reboot são comparados com um relógio que recomeçou e não são confiáveis.
+Leitura sem construir o árbitro (adição MINOR, agent-bar #312): `agent_runtime.gpu.arbiter.peek_file(db_path,
+clock_ns=time.monotonic_ns)` devolve o mesmo resultado, campo a campo, e é a única implementação das consultas: `GpuArbiter.peek()`
+é `peek_file` no arquivo e no relógio do próprio árbitro. Existe porque construir um `GpuArbiter` ESCREVE (cria a pasta e o schema),
+e um consumidor somente leitura, como a Agent Bar, não pode fazer isso. Não pede `TelemetrySource`, não lê a GPU e não cria nada:
+arquivo ausente, ou pasta ausente, é `available: false` com o motivo, e os dois continuam ausentes. Caminho que não nomeia arquivo
+(um NUL no texto) também é `available: false` com o motivo. `clock_ns` tem de ser o relógio com que o árbitro grava
+(`time.monotonic_ns`, o padrão dos dois): com outro relógio as idades não significam nada. Importar `agent_runtime.gpu.arbiter`
+carrega, além da biblioteca padrão, só o pacote `agent_runtime.gpu` com `arbiter`, `policy`, `procs`, `slot` e `telemetry`: nem
+`nvml`, nem `ctypes`, nem o EventStore.
 Quando quem esperava finalmente recebe a GPU, o árbitro emite `GPU_QUEUE_WAIT_ENDED {owner, workload, waited_s}` (espera MEDIDA no
 relógio monotônico do árbitro). `agent_runtime.gpu.queue_spans.QueueSpanSink` grava um `span/1.0` concluído (`category: queue_wait`,
 `resource: gpu`, `name: gpu_queue_wait`, `session_id` = dono, trace `gpu:<dono>` por padrão) no EventStore existente. Falha ao gravar
