@@ -78,18 +78,34 @@ def _subprocess_runner(argv: list[str], job_path: Path, out_dir: Path) -> int:
     return subprocess.run(argv, check=False).returncode
 
 
+def _attempt_resource(job: dict) -> str | None:
+    """What the attempt's executor runs on, read from the job document the executor received and never from the candidate's
+    kind: the adapter of a local model (``ollama`` is the only one in ``p2s.local_job.v1``), ``cpu`` for a deterministic
+    recipe. ``None`` (unknown: the span carries no ``resource``) when the document does not say."""
+    executor = job.get("executor") or {}
+    if executor.get("kind") == "local":
+        adapter = executor.get("adapter")
+        return adapter if isinstance(adapter, str) and adapter.strip() else None
+    return "cpu" if executor.get("kind") == "deterministic" else None
+
+
+def _span_outcome(status: object) -> str:
+    """The span outcome of an attempt that answered: OK, CANCELLED, or FAILED for every other status."""
+    return "OK" if status == "SUCCEEDED" else "CANCELLED" if status == "CANCELLED" else "FAILED"
+
+
 def _record_attempt_span(store: EventStore, trace_id: str, job: dict, candidate: Candidate, start: datetime, end: datetime,
-                         outcome: AttemptOutcome, session_id: str | None, parent_span_id: str | None) -> None:
+                         outcome: str, what: object, session_id: str | None, parent_span_id: str | None) -> None:
     """MC-13: one MEASURED ``span/1.0`` per executor attempt (wall clock around the executor call: model load + inference +
-    the executor's own work; the inference alone is not separable at this boundary, so it is never claimed). Never raises."""
+    the executor's own work; the inference alone is not separable at this boundary, so it is never claimed). ``what`` closes
+    the detail: the attempt's status, or ``RAISED <Class>`` / ``INTERRUPTED <Class>`` when the call did not answer.
+    Never raises."""
     global _WARNED
     try:
-        local = candidate.kind == "local"
-        emit_span(store, trace_id, f"local_job:{job['job_id']}", "local_job", start, end=end,
-                  outcome="OK" if outcome.status == "SUCCEEDED" else "CANCELLED" if outcome.status == "CANCELLED" else "FAILED",
+        emit_span(store, trace_id, f"local_job:{job['job_id']}", "local_job", start, end=end, outcome=outcome,
                   category="processing", session_id=session_id, parent_span_id=parent_span_id,
-                  executor_id=candidate.executor_id, resource="ollama" if local else "cpu",
-                  model=job["executor"].get("model_id"), detail=f"{job['task_type']} attempt {job['attempt']} {outcome.status}")
+                  executor_id=candidate.executor_id, resource=_attempt_resource(job),
+                  model=job["executor"].get("model_id"), detail=f"{job['task_type']} attempt {job['attempt']} {what}")
     except Exception as exc:  # observation must never break the job
         if not _WARNED:
             _WARNED = True
@@ -104,20 +120,34 @@ def run_local_job(candidate: Candidate, feedback: dict | None, *, task_id: str, 
                   clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                   monotonic: Callable[[], float] = time.monotonic) -> AttemptOutcome:
     """Run one attempt. With ``store`` (and a trace) the attempt is also recorded as a measured span; without, nothing changes.
-    The span starts at ``clock()`` and lasts the MONOTONIC elapsed time, so a wall-clock jump cannot invert or drop it."""
+    The span starts at ``clock()`` and lasts the MONOTONIC elapsed time, so a wall-clock jump cannot invert or drop it.
+    A call that raises instead of answering still leaves its span (FAILED; CANCELLED for an interruption such as
+    ``KeyboardInterrupt``) and the exception goes on to the caller unchanged. A job refused before the executor is called
+    (``build_job`` raising ``ValueError``) is not an attempt and leaves no span."""
+    job = build_job(task_id, task_type, candidate, inputs, sha40, attempt=attempt, feedback=feedback)
     if store is None:
-        return _run(candidate, feedback, task_id, task_type, inputs, sha40, attempt, work_dir, runner, python)[0]
+        return _run(job, work_dir, runner, python)
+    trace = trace_id or f"task:{task_id}"
     start, t0 = clock(), monotonic()
-    outcome, job = _run(candidate, feedback, task_id, task_type, inputs, sha40, attempt, work_dir, runner, python)
-    end = start + timedelta(seconds=max(0.0, monotonic() - t0))
-    _record_attempt_span(store, trace_id or f"task:{task_id}", job, candidate, start, end, outcome, session_id, parent_span_id)
+
+    def record(span_outcome: str, what: object) -> None:
+        end = start + timedelta(seconds=max(0.0, monotonic() - t0))
+        _record_attempt_span(store, trace, job, candidate, start, end, span_outcome, what, session_id, parent_span_id)
+
+    try:
+        outcome = _run(job, work_dir, runner, python)
+    except Exception as exc:  # the failed call stays on the trail; nothing is swallowed
+        record("FAILED", f"RAISED {exc.__class__.__name__}")
+        raise
+    except BaseException as exc:  # KeyboardInterrupt, SystemExit: stopped from outside, not a failure of the executor
+        record("CANCELLED", f"INTERRUPTED {exc.__class__.__name__}")
+        raise
+    record(_span_outcome(outcome.status), outcome.status)
     return outcome
 
 
-def _run(candidate: Candidate, feedback: dict | None, task_id: str, task_type: str, inputs: dict, sha40: str, attempt: int,
-         work_dir: str | Path, runner: Callable[[list[str], Path, Path], int], python: str) -> tuple[AttemptOutcome, dict]:
+def _run(job: dict, work_dir: str | Path, runner: Callable[[list[str], Path, Path], int], python: str) -> AttemptOutcome:
     work = Path(work_dir).resolve()
-    job = build_job(task_id, task_type, candidate, inputs, sha40, attempt=attempt, feedback=feedback)
     jobs, outs = work / "jobs", work / "out"
     jobs.mkdir(parents=True, exist_ok=True)
     outs.mkdir(parents=True, exist_ok=True)
@@ -127,13 +157,13 @@ def _run(candidate: Candidate, feedback: dict | None, task_id: str, task_type: s
     code = runner(argv, job_path, outs)
     out_path = outs / job["job_id"] / "outcome.json"
     if not out_path.is_file():
-        return AttemptOutcome("FAILED", error=f"INFRA:NO_OUTCOME exit={code}"), job
+        return AttemptOutcome("FAILED", error=f"INFRA:NO_OUTCOME exit={code}")
     try:
         doc = json.loads(out_path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
             raise ValueError(f"outcome is not an object: {type(doc).__name__}")
-        return outcome_from_document(doc), job
+        return outcome_from_document(doc)
     except (ValueError, KeyError) as exc:  # JSONDecodeError is a ValueError
         # The executor answered outside the contract (bad JSON, wrong schema, cloud use, unknown class):
         # the executor's protocol failure, recorded like any other failure, never an exception.
-        return AttemptOutcome("FAILED", error=f"PROTOCOL:INVALID_OUTCOME {exc}"[:500], failure_class="PROTOCOL"), job
+        return AttemptOutcome("FAILED", error=f"PROTOCOL:INVALID_OUTCOME {exc}"[:500], failure_class="PROTOCOL")
