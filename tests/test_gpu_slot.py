@@ -37,11 +37,46 @@ def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):
     assert a.status()["lease"] is None and slot.released.released
 
 
-def test_the_heartbeat_keeps_the_lease_past_its_first_expiry(arb):
-    a, _ = arb
+class StepClock:
+    """Arbiter clock that only moves when the test moves it: lease expiry no longer depends on CPU load (#102)."""
+
+    def __init__(self):
+        self.ns = 10**12
+
+    def __call__(self):
+        return self.ns
+
+
+def _expires(db):
+    with sqlite3.connect(db) as c:
+        row = c.execute("SELECT expires_ns FROM gpu_lease").fetchone()
+    c.close()
+    return None if row is None else row[0]
+
+
+def test_the_heartbeat_keeps_the_lease_past_its_first_expiry(tmp_path):
+    clock, db = StepClock(), tmp_path / "g.sqlite"
+    a = GpuArbiter(db, WallSource(), lease_s=0.6, monitor_required=False, hold_settle_s=0.0, clock_ns=clock)
+    half = 300_000_000                                    # half a lease per step
     with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
-        time.sleep(1.5)                                   # 2.5 lease lengths
+        for _ in range(5):                                # 5 half-leases = 2.5 lease lengths of arbiter time
+            clock.ns += half
+            deadline = time.monotonic() + 30              # a starved thread only makes this slower, never wrong
+            while _expires(db) != clock.ns + 600_000_000:   # the heartbeat renewed the lease at the new arbiter time
+                assert time.monotonic() < deadline, "heartbeat never renewed the lease"
+                assert not slot.lost
+                time.sleep(0.01)
         assert slot.still_valid() and not slot.lost
+
+
+def test_without_a_heartbeat_the_same_arbiter_time_expires_the_lease(tmp_path):
+    """Control for the test above: the step clock really expires a lease nobody renews."""
+    clock, db = StepClock(), tmp_path / "g.sqlite"
+    a = GpuArbiter(db, WallSource(), lease_s=0.6, monitor_required=False, hold_settle_s=0.0, clock_ns=clock)
+    adm = a.request("me", "llama", 4000.0, os.getpid(), peak_proven=True)
+    assert adm.granted and a.validate(adm.lease)
+    clock.ns += 700_000_000
+    assert not a.validate(adm.lease)
 
 
 def test_a_refusal_raises_and_the_body_never_runs(arb):
