@@ -19,6 +19,7 @@ Contract:
 - The telemetry read happens BEFORE the transaction, and every judgement of age, monitor and expiry uses the
   clock read INSIDE it, so neither a hung driver call nor a long wait for the database can make a reading look fresh.
 - The arbiter never kills, suspends or signals a process, touches no hardware setting and starts no workload.
+- ``peek_file`` looks at an arbiter file without being an arbiter: read-only, it builds nothing and reads no telemetry.
 """
 
 from __future__ import annotations
@@ -128,6 +129,54 @@ class Released:
 
 def _finite(*values: float) -> bool:
     return all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values)
+
+
+def peek_file(db_path: str | Path, clock_ns: Callable[[], int] = time.monotonic_ns) -> dict:
+    """READ-ONLY look at an arbiter file: who holds the GPU and who waits, for dashboards (MC-15). It needs no ``GpuArbiter``
+    (whose constructor creates the folder and writes the schema) and no ``TelemetrySource``, so a consumer that must never
+    write, like the Agent Bar, can call it. ``GpuArbiter.peek()`` is this function on the arbiter's own file and clock.
+    ``clock_ns`` must be the clock the arbiter writes with (``time.monotonic_ns``, the default of both): an age is that clock
+    minus a stamp in the file, and a stamp from the future is reported as ``None``.
+    It opens the file with ``mode=ro``: no write lock, no ``_enter`` housekeeping, no telemetry read, no policy change. It can
+    never admit, refuse, release or expire anything, so it cannot compete with a job for the GPU. It creates nothing: a
+    missing file, or a missing folder, stays missing. Anything unreadable, a path that cannot name a file included, is
+    ``available: False`` with the reason (never an empty queue by omission).
+    The lease carries its expiry: ``expires_in_s`` is the time left on the arbiter clock (the number ``status()`` gives)
+    and goes NEGATIVE once the lease is past its time (how long ago it expired); ``expired`` is the arbiter's own test
+    (``now >= expires_ns``, the one ``validate`` and ``request`` use), so a dashboard never re-derives the boundary. An
+    expired lease is still the row in the file: nothing is cleaned up here, and the arbiter does not reuse a GPU because
+    a lease expired (GPU-R14). ``expired`` means "the holder stopped renewing", never "the GPU is free".
+    The "creates no file" guarantee assumes the rollback-journal mode this arbiter uses (it never sets WAL)."""
+    try:
+        con = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    except (sqlite3.Error, OSError, ValueError) as exc:      # OSError, ValueError: the path cannot name a file (a NUL in it)
+        return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        now = clock_ns()
+
+        def age(stamp_ns):
+            return None if stamp_ns is None or stamp_ns > now else (now - stamp_ns) / NS_PER_S
+
+        gpu = con.execute("SELECT value FROM gpu_state WHERE key='gpu_uuid'").fetchone()
+        lease = con.execute("SELECT * FROM gpu_lease LIMIT 1").fetchone()
+        hold = con.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
+        waiters = [{"owner": r["owner"], "workload": r["workload"], "reason": r["reason"], "queued_s": age(r["since_ns"])}
+                   for r in con.execute("SELECT owner,workload,reason,since_ns FROM gpu_waiters ORDER BY since_ns")]
+        oom = [{"workload": r["workload"], "count": r["count"], "cool_off_s": max(0.0, (r["until_ns"] - now) / NS_PER_S)}
+               for r in con.execute("SELECT workload,count,until_ns FROM gpu_oom WHERE until_ns>?", (now,))]
+        return {"available": True, "gpu_uuid": gpu["value"] if gpu else None,
+                "lease": None if lease is None else {"owner": lease["owner"], "workload": lease["workload"], "vram_mib": lease["vram_mib"],
+                                                    "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"]),
+                                                    "expires_in_s": (lease["expires_ns"] - now) / NS_PER_S,
+                                                    "expired": now >= lease["expires_ns"]},
+                "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "held_s": age(hold["since_ns"])},
+                "waiters": waiters, "oom_cool_off": oom}
+    except sqlite3.Error as exc:
+        return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
+    finally:
+        con.close()
 
 
 class GpuArbiter:
@@ -651,46 +700,9 @@ class GpuArbiter:
         self._emit(events)
 
     def peek(self) -> dict:
-        """READ-ONLY look at who holds the GPU and who waits, for dashboards (MC-15). It opens the file with ``mode=ro``: no write
-        lock, no ``_enter`` housekeeping, no telemetry read, no policy change. It can never admit, refuse, release or expire
-        anything, so it cannot compete with a job for the GPU. Anything unreadable is ``available: False`` with the reason
-        (never an empty queue by omission). Ages come from the arbiter clock; a stamp from the future is reported as ``None``.
-        The lease carries its expiry: ``expires_in_s`` is the time left on the arbiter clock (the number ``status()`` gives)
-        and goes NEGATIVE once the lease is past its time (how long ago it expired); ``expired`` is the arbiter's own test
-        (``now >= expires_ns``, the one ``validate`` and ``request`` use), so a dashboard never re-derives the boundary. An
-        expired lease is still the row in the file: nothing is cleaned up here, and the arbiter does not reuse a GPU because
-        a lease expired (GPU-R14). ``expired`` means "the holder stopped renewing", never "the GPU is free".
-        The "creates no file" guarantee assumes the rollback-journal mode this arbiter uses (it never sets WAL)."""
-        try:
-            con = sqlite3.connect(f"{Path(self._path).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        except sqlite3.Error as exc:
-            return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
-        try:
-            con.row_factory = sqlite3.Row
-            con.execute("PRAGMA query_only=ON")
-            now = self._clock()
-
-            def age(stamp_ns):
-                return None if stamp_ns is None or stamp_ns > now else (now - stamp_ns) / NS_PER_S
-
-            gpu = con.execute("SELECT value FROM gpu_state WHERE key='gpu_uuid'").fetchone()
-            lease = con.execute("SELECT * FROM gpu_lease LIMIT 1").fetchone()
-            hold = con.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
-            waiters = [{"owner": r["owner"], "workload": r["workload"], "reason": r["reason"], "queued_s": age(r["since_ns"])}
-                       for r in con.execute("SELECT owner,workload,reason,since_ns FROM gpu_waiters ORDER BY since_ns")]
-            oom = [{"workload": r["workload"], "count": r["count"], "cool_off_s": max(0.0, (r["until_ns"] - now) / NS_PER_S)}
-                   for r in con.execute("SELECT workload,count,until_ns FROM gpu_oom WHERE until_ns>?", (now,))]
-            return {"available": True, "gpu_uuid": gpu["value"] if gpu else None,
-                    "lease": None if lease is None else {"owner": lease["owner"], "workload": lease["workload"], "vram_mib": lease["vram_mib"],
-                                                        "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"]),
-                                                        "expires_in_s": (lease["expires_ns"] - now) / NS_PER_S,
-                                                        "expired": now >= lease["expires_ns"]},
-                    "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "held_s": age(hold["since_ns"])},
-                    "waiters": waiters, "oom_cool_off": oom}
-        except sqlite3.Error as exc:
-            return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
-        finally:
-            con.close()
+        """``peek_file`` on this arbiter's own file and clock: the READ-ONLY look at who holds the GPU and who waits (MC-15).
+        The queries live in ``peek_file`` only; it says what the result carries and what a look can never do."""
+        return peek_file(self._path, self._clock)
 
     def status(self) -> dict:
         """Everything the UI shows, read from here so the UI keeps no policy of its own (GPU-R12)."""

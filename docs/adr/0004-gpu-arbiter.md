@@ -32,6 +32,7 @@ Ollama, um futuro provider NVIDIA NIM e o V-Ray GPU disputam VRAM e energia sem 
 
 12b. **Observação da fila (aditivo, só leitura).** `peek()` abre o arquivo `mode=ro` e nunca lê a GPU nem escreve; o evento `GPU_QUEUE_WAIT_ENDED` carrega a espera medida e o `QueueSpanSink` a grava como `span/1.0` (`queue_wait`). Nenhuma decisão de admissão depende disso.
 12c. **Vencimento da lease no `peek()` (aditivo).** A lease lida traz `expires_in_s` (negativo depois do prazo) e `expired` (`agora >= expires_ns`, o mesmo teste do árbitro). Sem isso, uma lease cujo dono parou de renovar aparecia como ocupação atual até a próxima chamada que escreve. Vencida não quer dizer livre (decisão 4: lease expirado não é reutilizado por expirar), e o `peek()` continua sem limpar nem reconciliar.
+12d. **Leitura sem construir o árbitro (aditivo, agent-bar#312).** `peek_file(caminho, relógio)` é função de módulo em `agent_runtime.gpu.arbiter` e passa a ser a única implementação das consultas; `peek()` delega a ela. O construtor do `GpuArbiter` cria a pasta e grava o schema, então um consumidor somente leitura (a Agent Bar) não pode construí-lo só para olhar, e vinha mantendo uma cópia das consultas. A função fica no módulo do schema porque as consultas mudam junto com ele, e um módulo à parte não deixaria o import mais leve: o `__init__` do pacote já importa `arbiter`. Esse import não carrega `nvml`, `ctypes` nem o EventStore. Arquivo ou pasta ausente é `available: false` com o motivo, e nada é criado.
 
 ## Alternativas descartadas
 
