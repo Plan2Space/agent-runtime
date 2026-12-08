@@ -31,6 +31,7 @@ Ollama, um futuro provider NVIDIA NIM e o V-Ray GPU disputam VRAM e energia sem 
 12. Eventos saem por um callback (`GPU_LEASE_GRANTED`, `GPU_ADMISSION_REFUSED`, `GPU_LEASE_RECLAIMED`, `GPU_LEASE_RELEASED`, `GPU_LEASE_LOST`, `GPU_OOM_RECORDED`, `GPU_PROFILE_CHANGED`, `GPU_THERMAL_LATCH_RESET`). Ligá-los ao EventStore é uma mudança aditiva de contrato e fica para o PR de integração (M3).
 
 12b. **Observação da fila (aditivo, só leitura).** `peek()` abre o arquivo `mode=ro` e nunca lê a GPU nem escreve; o evento `GPU_QUEUE_WAIT_ENDED` carrega a espera medida e o `QueueSpanSink` a grava como `span/1.0` (`queue_wait`). Nenhuma decisão de admissão depende disso.
+12c. **Vencimento da lease no `peek()` (aditivo).** A lease lida traz `expires_in_s` (negativo depois do prazo) e `expired` (`agora >= expires_ns`, o mesmo teste do árbitro). Sem isso, uma lease cujo dono parou de renovar aparecia como ocupação atual até a próxima chamada que escreve. Vencida não quer dizer livre (decisão 4: lease expirado não é reutilizado por expirar), e o `peek()` continua sem limpar nem reconciliar.
 
 ## Alternativas descartadas
 

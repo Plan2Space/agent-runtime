@@ -65,6 +65,44 @@ def test_peek_of_a_missing_arbiter_file_is_unavailable_not_an_empty_queue(tmp_pa
     assert snap["available"] is False and snap["reason"]
 
 
+def test_peek_reports_the_time_left_on_a_live_lease_and_follows_a_renewal(tmp_path):
+    arb, _, clock = _world(tmp_path)                                       # lease_s=30
+    lease = arb.request("holder", "llama", 8000.0, 111, peak_proven=True).lease
+    clock.advance(12)
+    snap = arb.peek()["lease"]
+    assert snap["expires_in_s"] == pytest.approx(18.0) and snap["expired"] is False        # expires_ns in the future
+    assert snap["expires_in_s"] == pytest.approx(arb.status()["lease"]["expires_in_s"])    # the number status() gives
+    assert arb.heartbeat(lease) is not None
+    again = arb.peek()["lease"]
+    assert again["expires_in_s"] == pytest.approx(30.0) and again["expired"] is False
+
+
+def test_peek_reports_an_expired_lease_as_expired_and_cleans_nothing_up(tmp_path):
+    arb, src, clock = _world(tmp_path)
+    assert arb.request("holder", "llama", 8000.0, 111, peak_proven=True).granted
+    clock.advance(45)                                                      # 15 s past the 30 s lease: expires_ns in the past
+    reads, before = src.reads, _digest(tmp_path / "gpu.sqlite")
+    snap = arb.peek()
+    assert snap["lease"]["expired"] is True and snap["lease"]["expires_in_s"] == pytest.approx(-15.0)
+    assert snap["lease"]["owner"] == "holder" and snap["lease"]["held_s"] == pytest.approx(45.0)   # still the row in the file
+    assert arb.peek() == snap                                              # looking twice changes nothing
+    assert src.reads == reads and _digest(tmp_path / "gpu.sqlite") == before          # no telemetry read, no write
+    # the arbiter itself does not free the GPU because the lease expired (GPU-R14): expired is not "free"
+    refused = arb.request("other", "render", 4000.0, 222, peak_proven=True)
+    assert not refused.granted and "GPU_LEASE_LOST" in refused.reasons
+
+
+def test_peek_calls_a_lease_expired_at_the_instant_the_arbiter_does(tmp_path):
+    arb, _, clock = _world(tmp_path)
+    lease = arb.request("holder", "llama", 8000.0, 111, peak_proven=True).lease
+    clock.advance(30)                                                      # exactly at expires_ns
+    snap = arb.peek()["lease"]
+    assert snap["expires_in_s"] == 0.0 and snap["expired"] is True
+    assert arb.validate(lease) is False                                    # same boundary as the fencing check
+    clock.ns -= 1                                                          # one nanosecond earlier it is still held
+    assert arb.peek()["lease"]["expired"] is False and arb.validate(lease) is True
+
+
 def test_a_wait_that_ends_in_a_grant_becomes_a_measured_queue_wait_span(tmp_path):
     store = EventStore(tmp_path / "events.sqlite")
     end = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)

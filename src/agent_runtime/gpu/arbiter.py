@@ -655,6 +655,11 @@ class GpuArbiter:
         lock, no ``_enter`` housekeeping, no telemetry read, no policy change. It can never admit, refuse, release or expire
         anything, so it cannot compete with a job for the GPU. Anything unreadable is ``available: False`` with the reason
         (never an empty queue by omission). Ages come from the arbiter clock; a stamp from the future is reported as ``None``.
+        The lease carries its expiry: ``expires_in_s`` is the time left on the arbiter clock (the number ``status()`` gives)
+        and goes NEGATIVE once the lease is past its time (how long ago it expired); ``expired`` is the arbiter's own test
+        (``now >= expires_ns``, the one ``validate`` and ``request`` use), so a dashboard never re-derives the boundary. An
+        expired lease is still the row in the file: nothing is cleaned up here, and the arbiter does not reuse a GPU because
+        a lease expired (GPU-R14). ``expired`` means "the holder stopped renewing", never "the GPU is free".
         The "creates no file" guarantee assumes the rollback-journal mode this arbiter uses (it never sets WAL)."""
         try:
             con = sqlite3.connect(f"{Path(self._path).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
@@ -677,7 +682,9 @@ class GpuArbiter:
                    for r in con.execute("SELECT workload,count,until_ns FROM gpu_oom WHERE until_ns>?", (now,))]
             return {"available": True, "gpu_uuid": gpu["value"] if gpu else None,
                     "lease": None if lease is None else {"owner": lease["owner"], "workload": lease["workload"], "vram_mib": lease["vram_mib"],
-                                                        "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"])},
+                                                        "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"]),
+                                                        "expires_in_s": (lease["expires_ns"] - now) / NS_PER_S,
+                                                        "expired": now >= lease["expires_ns"]},
                     "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "held_s": age(hold["since_ns"])},
                     "waiters": waiters, "oom_cool_off": oom}
         except sqlite3.Error as exc:
