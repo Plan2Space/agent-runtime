@@ -29,11 +29,11 @@ def lease_span_id(lease: Lease) -> str:
     return f"gpu_lease:{lease.gpu_uuid}:{lease.token}"
 
 
-def _record_lease_span(store: EventStore, trace_id: str, lease: Lease, start: datetime, end: datetime, ok: bool, *,
+def _record_lease_span(store: EventStore, trace_id: str, lease: Lease, start: datetime, end: datetime, outcome: str, *,
                        session_id: str | None, parent_span_id: str | None, workflow_id: str | None, run_id: str | None) -> None:
     global _WARNED
     try:
-        emit_span(store, trace_id, lease_span_id(lease), "gpu_lease", start, end=end, outcome="OK" if ok else "FAILED",
+        emit_span(store, trace_id, lease_span_id(lease), "gpu_lease", start, end=end, outcome=outcome,
                   category="processing", resource="gpu", session_id=session_id, parent_span_id=parent_span_id,
                   workflow_id=workflow_id, run_id=run_id, detail=f"{lease.workload} {lease.vram_mib:.0f} MiB token {lease.token}")
     except Exception as exc:  # observation must never break the job
@@ -43,7 +43,7 @@ def _record_lease_span(store: EventStore, trace_id: str, lease: Lease, start: da
 
 
 def run_local_job_gated(arbiter: GpuArbiter, candidate: Candidate, feedback: dict | None, *, owner: str, vram_mib: float,
-                        task_id: str, workload: str = "ollama", peak_proven: bool = False, heartbeat_s: float = 10.0, store: EventStore | None = None,
+                        task_id: str, workload: str = "ollama", peak_proven: bool = False, heartbeat_s: float | None = None, store: EventStore | None = None,
                         trace_id: str | None = None, session_id: str | None = None, parent_span_id: str | None = None,
                         workflow_id: str | None = None, run_id: str | None = None,
                         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -52,12 +52,27 @@ def run_local_job_gated(arbiter: GpuArbiter, candidate: Candidate, feedback: dic
                   workflow_id=workflow_id, run_id=run_id, clock=clock, monotonic=monotonic, **job_kwargs)
     if candidate.kind != "local":
         return run_local_job(candidate, feedback, parent_span_id=parent_span_id, **common)
-    with gpu_slot(arbiter, owner, workload, vram_mib, peak_proven=peak_proven, heartbeat_s=heartbeat_s) as slot:        # GpuRefused propagates: stay WAITING
-        lease = slot.lease
-        start, t0 = clock(), monotonic()
-        outcome = run_local_job(candidate, feedback, parent_span_id=lease_span_id(lease), **common)
-        end = start + timedelta(seconds=max(0.0, monotonic() - t0))
-        if store is not None:
-            _record_lease_span(store, common["trace_id"], lease, start, end, not slot.lost, session_id=session_id,
+    beat = heartbeat_s if heartbeat_s is not None else arbiter.lease_seconds / 3          # the most the slot accepts
+    lease: Lease | None = None
+    start = end = None
+    lease_outcome = "FAILED"
+    try:
+        with gpu_slot(arbiter, owner, workload, vram_mib, peak_proven=peak_proven, heartbeat_s=beat) as slot:   # GpuRefused propagates: stay WAITING
+            lease = slot.lease
+            start, t0 = clock(), monotonic()
+            try:
+                outcome = run_local_job(candidate, feedback, parent_span_id=lease_span_id(lease), **common)
+                lease_outcome = "FAILED" if slot.lost else "OK"
+            except Exception:
+                lease_outcome = "FAILED"
+                raise
+            except BaseException:                      # stopped from outside (KeyboardInterrupt, SystemExit): not a failure
+                lease_outcome = "CANCELLED"
+                raise
+            finally:
+                end = start + timedelta(seconds=max(0.0, monotonic() - t0))          # the job's hold, taken before any write
+    finally:                                           # the lease is already released here: recording never lengthens the hold
+        if store is not None and lease is not None and start is not None and end is not None:
+            _record_lease_span(store, common["trace_id"], lease, start, end, lease_outcome, session_id=session_id,
                                parent_span_id=parent_span_id, workflow_id=workflow_id, run_id=run_id)
     return outcome

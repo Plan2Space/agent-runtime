@@ -57,9 +57,10 @@ def arb(tmp_path):
 
 
 def _go(tmp_path, arb, store, calls, cand=LOCAL, attempt=1, **kw):
+    runner = kw.pop("runner", None) or _runner(calls)
     return run_local_job_gated(arb, cand, None, owner="sess-1", vram_mib=4000.0, peak_proven=True, task_id="t1",
                                task_type="build", inputs={"fixture_ref": "r"}, sha40=SHA, attempt=attempt, work_dir=tmp_path,
-                               runner=_runner(calls), store=store, trace_id="tr", session_id="sess-1", workflow_id="wf-9",
+                               runner=runner, store=store, trace_id="tr", session_id="sess-1", workflow_id="wf-9",
                                run_id="run-3", clock=lambda: T0, monotonic=Mono(), **kw)
 
 
@@ -69,7 +70,7 @@ def test_a_local_attempt_is_leased_released_and_recorded_with_correlation(tmp_pa
     assert arb.status()["lease"] is None                                      # released
     by_name = {s["name"]: s for s in spans_for_trace(store, "tr")}
     lease, job = by_name["gpu_lease"], by_name["local_job"]
-    assert lease["span_id"].startswith(f"gpu_lease:{FAKE_UUID}:") and lease["resource"] == "gpu"
+    assert lease["span_id"].startswith(f"gpu_lease:{FAKE_UUID}:") and lease["resource"] == "gpu" and lease["outcome"] == "OK"
     assert job["parent_span_id"] == lease["span_id"]
     for s in (lease, job):                                                    # every record keeps workflow, run and session
         assert (s["workflow_id"], s["run_id"], s["session_id"]) == ("wf-9", "run-3", "sess-1")
@@ -82,7 +83,6 @@ def test_each_grant_has_its_own_lease_span_id(tmp_path, arb):
     _go(tmp_path, arb, store, calls, attempt=2)
     ids = [s["span_id"] for s in spans_for_trace(store, "tr") if s["name"] == "gpu_lease"]
     assert len(ids) == len(set(ids)) == 2
-    assert lease_span_id.__name__ == "lease_span_id"
 
 
 def test_a_refusal_keeps_the_job_waiting_and_records_nothing(tmp_path, arb):
@@ -109,3 +109,59 @@ def test_a_recording_failure_never_breaks_the_job_or_the_release(tmp_path, arb, 
                                   store=store, trace_id="tr", session_id="  ")
     assert out.status == "SUCCEEDED" and arb.status()["lease"] is None
     assert sum("gpu lease span not recorded" in r.message for r in caplog.records) == 1
+
+
+def test_a_job_that_raises_still_leaves_the_lease_span_and_frees_the_gpu(tmp_path, arb):
+    store = EventStore(tmp_path / "e.sqlite")
+
+    def boom(*a):
+        raise RuntimeError("executor crashed")
+
+    with pytest.raises(RuntimeError):
+        _go(tmp_path, arb, store, [], runner=boom)
+    assert arb.status()["lease"] is None
+    by_name = {s["name"]: s for s in spans_for_trace(store, "tr")}
+    assert by_name["gpu_lease"]["outcome"] == "FAILED" and by_name["local_job"]["outcome"] == "FAILED"
+    assert by_name["local_job"]["parent_span_id"] == by_name["gpu_lease"]["span_id"]          # the parent exists
+
+
+def test_an_interruption_marks_the_lease_cancelled_and_frees_the_gpu(tmp_path, arb):
+    store = EventStore(tmp_path / "e.sqlite")
+
+    def stop(*a):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _go(tmp_path, arb, store, [], runner=stop)
+    assert arb.status()["lease"] is None
+    assert {s["name"]: s["outcome"] for s in spans_for_trace(store, "tr")} == {"gpu_lease": "CANCELLED", "local_job": "CANCELLED"}
+
+
+def test_a_lease_lost_during_the_job_is_recorded_as_failed(tmp_path, arb, monkeypatch):
+    import time
+    from contextlib import contextmanager
+    store, box, calls = EventStore(tmp_path / "e.sqlite"), {}, []
+    real = gpu_job.gpu_slot
+
+    @contextmanager
+    def spy(*a, **k):
+        with real(*a, **k) as h:
+            box["slot"] = h
+            yield h
+
+    monkeypatch.setattr(gpu_job, "gpu_slot", spy)
+    ok_runner = _runner(calls)
+
+    def lose_the_lease(argv, job_path, out_dir):
+        arb.release(box["slot"].lease)                  # the arbiter no longer knows this lease
+        time.sleep(0.5)                                 # the slot's heartbeat notices
+        return ok_runner(argv, job_path, out_dir)
+
+    assert _go(tmp_path, arb, store, calls, runner=lose_the_lease, heartbeat_s=0.05).status == "SUCCEEDED"
+    assert box["slot"].lost
+    assert {s["name"]: s["outcome"] for s in spans_for_trace(store, "tr")}["gpu_lease"] == "FAILED"
+
+
+def test_a_short_lease_arbiter_works_with_the_default_heartbeat(tmp_path):
+    short = GpuArbiter(tmp_path / "s.sqlite", Source(), lease_s=6.0, monitor_required=False, hold_settle_s=0.0)
+    assert _go(tmp_path, short, EventStore(tmp_path / "e.sqlite"), []).status == "SUCCEEDED"

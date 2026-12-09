@@ -187,9 +187,9 @@ executa a tentativa LOCAL dentro de `gpu_slot` (o árbitro decide; este módulo 
 mútua, temperatura ou memória muda, nenhum monitor novo). Recusa (`GpuRefused`) sobe ao chamador, que mantém o job em espera: sem
 retry, sem trocar de provedor. Candidato determinístico/nuvem roda sem a GPU. Com `store`, grava um `span/1.0` concluído
 `name: gpu_lease`, `resource: gpu`, `span_id: gpu_lease:<gpu_uuid>:<token>` (o token de fencing só cresce por GPU: id único por
-concessão), duração = delta MONOTÔNICO, e o `local_job` da tentativa fica como filho (`parent_span_id`). `span/1.0` ganhou os campos
-opcionais `workflow_id` e `run_id` (aditivo): todo span do lease e do job carrega workflow, run e sessão, para correlação. Falha ao
-gravar nunca quebra o job nem a liberação do lease: engole e avisa uma vez.
+concessão, dentro de um mesmo arquivo do árbitro; recriar o arquivo reinicia o token), duração = delta MONOTÔNICO, e o `local_job` da tentativa fica como filho (`parent_span_id`). `span/1.0` ganhou os campos
+opcionais `workflow_id` e `run_id` (aditivo): todo span do lease e do job carrega workflow, run e sessão, para correlação. Exceção do job grava o span do lease (FAILED; CANCELLED em interrupção) e sobe inalterada; o span é gravado DEPOIS da liberação do
+lease. Perda do lease no meio do job = `FAILED`. Falha ao gravar nunca quebra o job nem a liberação: engole e avisa uma vez.
 
 ### Emissor de heartbeat (sessão → EventStore): `python -m agent_runtime.heartbeat`
 
