@@ -95,7 +95,8 @@ def _span_outcome(status: object) -> str:
 
 
 def _record_attempt_span(store: EventStore, trace_id: str, job: dict, candidate: Candidate, start: datetime, end: datetime,
-                         outcome: str, what: object, session_id: str | None, parent_span_id: str | None) -> None:
+                         outcome: str, what: object, session_id: str | None, parent_span_id: str | None,
+                         workflow_id: str | None = None, run_id: str | None = None) -> None:
     """MC-13: one MEASURED ``span/1.0`` per executor attempt (wall clock around the executor call: model load + inference +
     the executor's own work; the inference alone is not separable at this boundary, so it is never claimed). ``what`` closes
     the detail: the attempt's status, or ``RAISED <Class>`` / ``INTERRUPTED <Class>`` when the call did not answer.
@@ -104,7 +105,7 @@ def _record_attempt_span(store: EventStore, trace_id: str, job: dict, candidate:
     try:
         emit_span(store, trace_id, f"local_job:{job['job_id']}", "local_job", start, end=end, outcome=outcome,
                   category="processing", session_id=session_id, parent_span_id=parent_span_id,
-                  executor_id=candidate.executor_id, resource=_attempt_resource(job),
+                  workflow_id=workflow_id, run_id=run_id, executor_id=candidate.executor_id, resource=_attempt_resource(job),
                   model=job["executor"].get("model_id"), detail=f"{job['task_type']} attempt {job['attempt']} {what}")
     except Exception as exc:  # observation must never break the job
         if not _WARNED:
@@ -117,6 +118,7 @@ def run_local_job(candidate: Candidate, feedback: dict | None, *, task_id: str, 
                   runner: Callable[[list[str], Path, Path], int] = _subprocess_runner,
                   python: str = sys.executable, store: EventStore | None = None, trace_id: str | None = None,
                   session_id: str | None = None, parent_span_id: str | None = None,
+                  workflow_id: str | None = None, run_id: str | None = None,
                   clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                   monotonic: Callable[[], float] = time.monotonic) -> AttemptOutcome:
     """Run one attempt. With ``store`` (and a trace) the attempt is also recorded as a measured span; without, nothing changes.
@@ -132,7 +134,8 @@ def run_local_job(candidate: Candidate, feedback: dict | None, *, task_id: str, 
 
     def record(span_outcome: str, what: object) -> None:
         end = start + timedelta(seconds=max(0.0, monotonic() - t0))
-        _record_attempt_span(store, trace, job, candidate, start, end, span_outcome, what, session_id, parent_span_id)
+        _record_attempt_span(store, trace, job, candidate, start, end, span_outcome, what, session_id, parent_span_id,
+                             workflow_id, run_id)
 
     try:
         outcome = _run(job, work_dir, runner, python)

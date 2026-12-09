@@ -13,6 +13,7 @@
     "category": {"enum": ["processing", "queue_wait", "lock_wait"], "default": "processing"},
     "vray_mode": {"enum": ["cpu", "gpu", "unknown"]},
     "session_id": {"type": "string"}, "executor_id": {"type": "string"}, "camera": {"type": "string"},
+    "workflow_id": {"type": "string"}, "run_id": {"type": "string"},
     "resource": {"type": "string"}, "model": {"type": "string"}, "detail": {"type": "string"}
   },
   "additionalProperties": true
