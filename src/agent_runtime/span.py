@@ -23,7 +23,8 @@ EVENT_TYPE = "SPAN"
 CATEGORIES = ("processing", "queue_wait", "lock_wait")
 OUTCOMES = ("OK", "FAILED", "CANCELLED", "UNKNOWN")
 VRAY_MODES = ("cpu", "gpu", "unknown")
-_OPTIONAL_STR = ("parent_span_id", "session_id", "executor_id", "camera", "resource", "model", "detail")
+_OPTIONAL_STR = ("parent_span_id", "session_id", "executor_id", "camera", "resource", "model", "detail",
+                 "workflow_id", "run_id")
 MAX_TEXT = 512
 MAX_BYTES = 4096
 
