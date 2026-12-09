@@ -498,7 +498,7 @@ class GpuArbiter:
         db.execute("DELETE FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload))
         if waiter is not None and now >= waiter["since_ns"]:          # a waiter that finally got the GPU: the wait was MEASURED (monotonic)
             events.append(("GPU_QUEUE_WAIT_ENDED", {"gpu": gpu, "owner": owner, "workload": workload,
-                                                    "waited_s": (now - waiter["since_ns"]) / NS_PER_S}))
+                                                    "token": token, "waited_s": (now - waiter["since_ns"]) / NS_PER_S}))
         events.append(("GPU_LEASE_GRANTED", {"gpu": gpu, "owner": owner, "workload": workload, "token": token, "vram_mib": vram_mib,
                                              "profile": profile.value, "temp_c": sample.temp_c,
                                              "isolated_benchmark": bool(isolated and not peak_proven)}))

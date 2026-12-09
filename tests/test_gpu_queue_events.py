@@ -162,3 +162,41 @@ def test_chained_isolates_observers_from_each_others_failures():
     seen = []
     chained(lambda n, d: (_ for _ in ()).throw(RuntimeError("x")), lambda n, d: seen.append(n))("E", {})
     assert seen == ["E"]
+
+
+def test_two_waits_for_the_same_owner_and_workload_in_the_same_second_keep_two_spans(tmp_path):
+    """Regression: the id used to be owner+workload+second, so the later span overwrote the earlier one."""
+    store = EventStore(tmp_path / "events.sqlite")
+    end = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+    arb, _, clock = _world(tmp_path, QueueSpanSink(store, now=lambda: end))        # frozen wall clock: both grants "in the same second"
+    for _ in range(2):
+        arb.set_profile(Profile.GAMING)
+        assert not arb.request("S1", "render", 4000.0, 222, peak_proven=True).granted
+        clock.advance(5)
+        arb.set_profile(Profile.ECO)
+        lease = arb.request("S1", "render", 4000.0, 222, peak_proven=True).lease
+        arb.release(lease)
+    spans = spans_for_trace(store, "gpu:S1")
+    assert len(spans) == 2 and len({s["span_id"] for s in spans}) == 2
+    assert all(s["span_id"].startswith("gpu_queue_wait:") for s in spans)
+
+
+def test_the_wait_span_id_carries_the_grants_fencing_token(tmp_path):
+    store = EventStore(tmp_path / "events.sqlite")
+    seen = []
+    arb, _, clock = _world(tmp_path, chained(QueueSpanSink(store), lambda n, d: seen.append((n, d))))
+    arb.set_profile(Profile.GAMING)
+    arb.request("S1", "render", 4000.0, 222, peak_proven=True)
+    clock.advance(3)
+    arb.set_profile(Profile.ECO)
+    lease = arb.request("S1", "render", 4000.0, 222, peak_proven=True).lease
+    [span] = spans_for_trace(store, "gpu:S1")
+    assert span["span_id"] == f"gpu_queue_wait:{lease.gpu_uuid}:{lease.token}"     # pairs with gpu_lease:<gpu>:<token>
+
+
+def test_an_event_without_a_token_still_gets_a_unique_span_id(tmp_path):
+    store = EventStore(tmp_path / "events.sqlite")
+    sink = QueueSpanSink(store)
+    for _ in range(2):
+        sink("GPU_QUEUE_WAIT_ENDED", {"owner": "S9", "workload": "ollama", "waited_s": 1.0})
+    assert len({s["span_id"] for s in spans_for_trace(store, "gpu:S9")}) == 2

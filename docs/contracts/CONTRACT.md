@@ -158,7 +158,8 @@ carrega, além da biblioteca padrão, só o pacote `agent_runtime.gpu` com `arbi
 `nvml`, nem `ctypes`, nem o EventStore.
 Quando quem esperava finalmente recebe a GPU, o árbitro emite `GPU_QUEUE_WAIT_ENDED {owner, workload, waited_s}` (espera MEDIDA no
 relógio monotônico do árbitro). `agent_runtime.gpu.queue_spans.QueueSpanSink` grava um `span/1.0` concluído (`category: queue_wait`,
-`resource: gpu`, `name: gpu_queue_wait`, `session_id` = dono, trace `gpu:<dono>` por padrão) no EventStore existente. Falha ao gravar
+`resource: gpu`, `name: gpu_queue_wait`, `session_id` = dono, trace `gpu:<dono>` por padrão, `span_id` único
+`gpu_queue_wait:<gpu_uuid>:<token de fencing>`, par do span `gpu_lease:<gpu_uuid>:<token>` do mesmo grant) no EventStore existente. Falha ao gravar
 nunca quebra a admissão: engole e avisa uma vez. Nada disso muda admissão, exclusão mútua, temperatura ou memória.
 
 ### Span de tentativa local (`local_job`, MC-13, produtor `run_local_job`)
