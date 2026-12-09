@@ -4,7 +4,9 @@ Plug it into the arbiter: ``GpuArbiter(..., on_event=QueueSpanSink(store))`` (or
 gets the GPU, the arbiter reports ``GPU_QUEUE_WAIT_ENDED`` with the wait it MEASURED on its monotonic clock; this sink writes one
 closed span (``category: queue_wait``, ``resource: gpu``) ending now and starting ``waited_s`` earlier.
 
-Two grants for the same owner and workload in the same second share a ``span_id`` (the later one wins); acceptable for a metric.
+Unique id: ``gpu_queue_wait:<gpu_uuid>:<fencing token>``. The token only grows per GPU, so two grants for the same owner and workload
+in the same second (or from two processes) never share a ``span_id``, and the id pairs with the ``gpu_lease:<gpu_uuid>:<token>`` span
+of the same grant. An event without a token (an older arbiter) falls back to a random id: still unique, just not pairable.
 
 Safety: observation only. It never touches admission, the lease or the GPU, and a failure to record NEVER breaks the job: it is
 swallowed and warned about once.
@@ -12,6 +14,7 @@ swallowed and warned about once.
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -39,7 +42,9 @@ class QueueSpanSink:
             owner, workload, waited = data["owner"], data["workload"], float(data["waited_s"])
             if not 0 <= waited < 7 * 24 * 3600:                       # absurd wait = a bad stamp, never a span
                 return
-            emit_span(self._store, self._trace(owner), f"gpu-queue:{owner}:{workload}:{end.timestamp():.0f}", SPAN_NAME,
+            gpu, token = data.get("gpu"), data.get("token")
+            span_id = f"gpu_queue_wait:{gpu}:{token}" if gpu and token is not None else f"gpu_queue_wait:{uuid.uuid4().hex}"
+            emit_span(self._store, self._trace(owner), span_id, SPAN_NAME,
                       end - timedelta(seconds=waited), end=end, outcome="OK", category="queue_wait", resource="gpu",
                       session_id=owner, detail=f"workload {workload}; wait measured by the arbiter (monotonic)")
         except Exception as exc:                                       # never break the job over telemetry
