@@ -165,3 +165,36 @@ def test_a_lease_lost_during_the_job_is_recorded_as_failed(tmp_path, arb, monkey
 def test_a_short_lease_arbiter_works_with_the_default_heartbeat(tmp_path):
     short = GpuArbiter(tmp_path / "s.sqlite", Source(), lease_s=6.0, monitor_required=False, hold_settle_s=0.0)
     assert _go(tmp_path, short, EventStore(tmp_path / "e.sqlite"), []).status == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_no_span_is_written_while_the_gpu_is_still_held(tmp_path, arb, monkeypatch, raises):
+    from agent_runtime import local_job
+
+    order: list[str] = []
+    real_release = arb.release
+
+    def release(*a, **kw):
+        order.append("released")
+        return real_release(*a, **kw)
+
+    monkeypatch.setattr(arb, "release", release)
+    for module in (local_job, gpu_job):
+        real = module.emit_span
+
+        def spy(store, trace_id, span_id, name, *a, _real=real, **kw):
+            order.append(name)
+            return _real(store, trace_id, span_id, name, *a, **kw)
+
+        monkeypatch.setattr(module, "emit_span", spy)
+
+    def boom(argv, job_path, out_dir):
+        raise OSError("executor gone")
+
+    store = EventStore(tmp_path / "e.sqlite")
+    if raises:
+        with pytest.raises(OSError):
+            _go(tmp_path, arb, store, [], runner=boom)
+    else:
+        _go(tmp_path, arb, store, [])
+    assert order == ["released", "local_job", "gpu_lease"], order

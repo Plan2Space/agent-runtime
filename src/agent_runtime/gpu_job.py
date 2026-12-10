@@ -56,12 +56,14 @@ def run_local_job_gated(arbiter: GpuArbiter, candidate: Candidate, feedback: dic
     lease: Lease | None = None
     start = end = None
     lease_outcome = "FAILED"
+    writes: list[Callable[[], None]] = []          # span writes wait until the GPU is free
     try:
         with gpu_slot(arbiter, owner, workload, vram_mib, peak_proven=peak_proven, heartbeat_s=beat) as slot:   # GpuRefused propagates: stay WAITING
             lease = slot.lease
             start, t0 = clock(), monotonic()
             try:
-                outcome = run_local_job(candidate, feedback, parent_span_id=lease_span_id(lease), **common)
+                outcome = run_local_job(candidate, feedback, parent_span_id=lease_span_id(lease), write_span=writes.append,
+                                        **common)
                 lease_outcome = "FAILED" if slot.lost else "OK"
             except Exception:
                 lease_outcome = "FAILED"
@@ -72,6 +74,8 @@ def run_local_job_gated(arbiter: GpuArbiter, candidate: Candidate, feedback: dic
             finally:
                 end = start + timedelta(seconds=max(0.0, monotonic() - t0))          # the job's hold, taken before any write
     finally:                                           # the lease is already released here: recording never lengthens the hold
+        for write in writes:
+            write()
         if store is not None and lease is not None and start is not None and end is not None:
             _record_lease_span(store, common["trace_id"], lease, start, end, lease_outcome, session_id=session_id,
                                parent_span_id=parent_span_id, workflow_id=workflow_id, run_id=run_id)

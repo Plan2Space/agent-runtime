@@ -120,12 +120,15 @@ def run_local_job(candidate: Candidate, feedback: dict | None, *, task_id: str, 
                   session_id: str | None = None, parent_span_id: str | None = None,
                   workflow_id: str | None = None, run_id: str | None = None,
                   clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-                  monotonic: Callable[[], float] = time.monotonic) -> AttemptOutcome:
+                  monotonic: Callable[[], float] = time.monotonic,
+                  write_span: Callable[[Callable[[], None]], object] = lambda write: write()) -> AttemptOutcome:
     """Run one attempt. With ``store`` (and a trace) the attempt is also recorded as a measured span; without, nothing changes.
     The span starts at ``clock()`` and lasts the MONOTONIC elapsed time, so a wall-clock jump cannot invert or drop it.
     A call that raises instead of answering still leaves its span (FAILED; CANCELLED for an interruption such as
     ``KeyboardInterrupt``) and the exception goes on to the caller unchanged. A job refused before the executor is called
-    (``build_job`` raising ``ValueError``) is not an attempt and leaves no span."""
+    (``build_job`` raising ``ValueError``) is not an attempt and leaves no span.
+    ``write_span`` receives the store write, already measured: a caller holding an exclusive resource passes a collector
+    and runs it after letting the resource go."""
     job = build_job(task_id, task_type, candidate, inputs, sha40, attempt=attempt, feedback=feedback)
     if store is None:
         return _run(job, work_dir, runner, python)
@@ -134,8 +137,8 @@ def run_local_job(candidate: Candidate, feedback: dict | None, *, task_id: str, 
 
     def record(span_outcome: str, what: object) -> None:
         end = start + timedelta(seconds=max(0.0, monotonic() - t0))
-        _record_attempt_span(store, trace, job, candidate, start, end, span_outcome, what, session_id, parent_span_id,
-                             workflow_id, run_id)
+        write_span(lambda: _record_attempt_span(store, trace, job, candidate, start, end, span_outcome, what, session_id,
+                                                parent_span_id, workflow_id, run_id))
 
     try:
         outcome = _run(job, work_dir, runner, python)
