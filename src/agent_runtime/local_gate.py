@@ -372,6 +372,8 @@ def open_arbiter(db: str | Path | None) -> tuple[Any, str]:
     """The arbiter on ``db`` (NVML telemetry), or ``(None, reason)``. Building it never loads a model."""
     if not db:
         return None, f"no GPU arbiter configured (--gpu-arbiter-db or ${GPU_ARBITER_ENV})"
+    if not Path(db).is_file():       # the arbiter would create a fresh file with no monitor: a typo must not look busy
+        return None, f"GPU arbiter {db} does not exist"
     from .gpu import GpuArbiter
     from .gpu.nvml import NvmlSource
     try:
@@ -393,7 +395,8 @@ def review_under_lease(rep: dict, diff: str, model: str, arbiter: Any, *, offlin
                        post: Callable = _post, tags: Callable[[], list[str]] = installed_models,
                        wait_s: float = GPU_WAIT_S, sleep: Callable[[float], None] = time.sleep,
                        monotonic: Callable[[], float] = time.monotonic) -> dict[str, Any]:
-    from .gpu import GpuRefused, gpu_slot
+    from .gpu import GpuRefused
+    from .gpu.arbiter import REASON_MEMORY
     base: dict[str, Any] = {"model": model, "risks": []}
     if arbiter is None:
         return {**base, "status": "SKIPPED_OFFLINE", "reason": offline_reason or "no GPU arbiter configured"}
@@ -401,23 +404,32 @@ def review_under_lease(rep: dict, diff: str, model: str, arbiter: Any, *, offlin
     deadline = monotonic() + wait_s
     while True:
         try:
-            with gpu_slot(arbiter, GPU_OWNER, f"{GPU_WORKLOAD}:{model}", vram, peak_proven=model in PROVEN_PEAK,
-                          heartbeat_s=arbiter.lease_seconds / 3) as slot:
-                gpu: dict[str, Any] = {"token": slot.lease.token, "vram_mib": vram}
-                if not slot.still_valid():          # fencing just before the irreversible step: loading the model
-                    return {**base, "status": "SKIPPED_BUSY", "reason": "GPU lease lost before loading", "gpu": gpu}
-                try:
-                    ai = review_with_local_model(rep, diff, model, post=post, tags=tags)
-                finally:
-                    gpu["unloaded"] = unload_model(model, post)     # still under the lease: the VRAM comes back first
-                gpu["lease_lost"] = slot.lost
-                return {**ai, "gpu": gpu}
+            return _review_once(rep, diff, model, arbiter, vram, base, post=post, tags=tags)
         except GpuRefused as e:
             left = deadline - monotonic()
-            if left <= 0:
-                return {**base, "status": "SKIPPED_BUSY", "reason": f"no GPU lease in {wait_s:.0f} s: {e}",
-                        "gpu": {"refused": list(e.reasons)}}
+            if left <= 0 or (REASON_MEMORY in e.reasons and e.retry_after_s is None):     # waiting cannot fix it
+                return {**base, "status": "SKIPPED_BUSY", "reason": f"no GPU lease: {e}", "gpu": {"refused": list(e.reasons)}}
             sleep(min(left, max(1.0, e.retry_after_s or GPU_POLL_S), GPU_POLL_S * 6))
+        except Exception as e:      # a locked or broken arbiter, an unexpected model error: the opinion never kills the gate
+            return {**base, "status": "SKIPPED_OFFLINE", "reason": f"{type(e).__name__}: {e}"}
+
+
+def _review_once(rep: dict, diff: str, model: str, arbiter: Any, vram: float, base: dict, *, post: Callable,
+                 tags: Callable[[], list[str]]) -> dict[str, Any]:
+    """One lease, one model call. Loss of the lease DURING the call is only recorded: the arbiter will not grant the GPU
+    to anyone while this live process holds an expired lease, and the model is unloaded right after."""
+    from .gpu import gpu_slot
+    with gpu_slot(arbiter, GPU_OWNER, f"{GPU_WORKLOAD}:{model}", vram, peak_proven=model in PROVEN_PEAK,
+                  heartbeat_s=arbiter.lease_seconds / 3) as slot:
+        gpu: dict[str, Any] = {"token": slot.lease.token, "vram_mib": vram}
+        if not slot.still_valid():          # fencing just before the irreversible step: loading the model
+            return {**base, "status": "SKIPPED_BUSY", "reason": "GPU lease lost before loading", "gpu": gpu}
+        try:
+            ai = review_with_local_model(rep, diff, model, post=post, tags=tags)
+        finally:
+            gpu["unloaded"] = unload_model(model, post)     # still under the lease: the VRAM comes back first
+        gpu["lease_lost"] = slot.lost
+        return {**ai, "gpu": gpu}
 
 
 def double_check(rep: dict, diff: str, model: str = MODEL, review: Callable | None = None, *, arbiter: Any = None,
