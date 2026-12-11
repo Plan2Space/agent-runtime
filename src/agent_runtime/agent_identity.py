@@ -1,8 +1,12 @@
-"""One governance for Claude Code and Codex.
+"""One governance for every engineering agent.
 
-Both engineering agents register with the same identity shape and claim tasks through the same
-EventStore facts, so the Agent Bar sees them side by side and a task has one owner whichever agent
-it is. There is no Codex-specific path.
+Agents register with the same identity shape and claim tasks through the same EventStore facts, so
+the Agent Bar sees them side by side and a task has one owner whichever agent it is. There is no
+agent-specific path.
+
+An agent can be RETIRED (ADR 0005): it stays a known name, so the facts it recorded keep reading as
+they always did, but a new session or claim for it is refused with the reason, never accepted in
+silence nor mapped to another agent. Codex was retired on 2026-12-11.
 """
 
 from __future__ import annotations
@@ -12,11 +16,25 @@ from dataclasses import asdict, dataclass
 
 from .event_store import EventStore
 
-AGENTS = frozenset({"claude-code", "codex"})
+ACTIVE_AGENTS = frozenset({"claude-code"})
+# name -> why it no longer starts sessions. The facts it recorded before stay readable.
+RETIRED_AGENTS: dict[str, str] = {
+    "codex": "Codex was retired from Plan2Space operations on 2026-12-11 (ADR 0005); "
+             "its recorded facts stay readable, new sessions are not started",
+}
+AGENTS = ACTIVE_AGENTS | frozenset(RETIRED_AGENTS)                     # every name a recorded fact may carry
 
 
 class OwnershipConflict(RuntimeError):
     pass
+
+
+class AgentRetired(ValueError):
+    """A new session or claim for a retired agent; carries the reason."""
+
+    def __init__(self, agent: str) -> None:
+        self.agent, self.reason = agent, RETIRED_AGENTS[agent]
+        super().__init__(f"agent {agent!r} is retired: {self.reason}")
 
 
 @dataclass(frozen=True)
@@ -28,8 +46,10 @@ class AgentIdentity:
     task_id: str
 
     def __post_init__(self) -> None:
-        if self.agent not in AGENTS:
-            raise ValueError(f"unknown agent {self.agent!r}; expected one of {sorted(AGENTS)}")
+        if self.agent in RETIRED_AGENTS:
+            raise AgentRetired(self.agent)
+        if self.agent not in ACTIVE_AGENTS:
+            raise ValueError(f"unknown agent {self.agent!r}; expected one of {sorted(ACTIVE_AGENTS)}")
         for k in ("session_id", "frente", "worktree", "task_id"):
             if not getattr(self, k):
                 raise ValueError(f"{k} must be non-empty")

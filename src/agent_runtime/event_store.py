@@ -59,7 +59,7 @@ EVENT_TYPES = frozenset({
     "ROUTING_DECIDED", "ROUTING_REFUSED", "EXECUTION_ATTEMPT_STARTED",
     "EXECUTION_ATTEMPT_FAILED", "EXECUTION_ESCALATED", "EXECUTION_COMPLETED",
     "EXECUTION_FAILED", "TOKENS_CONSUMED",
-    # One governance for Claude Code and Codex, RECORDED
+    # One governance for every engineering agent (agent_identity.py), RECORDED; a retired agent's facts stay readable
     "AGENT_SESSION_REGISTERED", "TASK_OWNERSHIP_CLAIMED", "TASK_OWNERSHIP_RELEASED",
     "SESSION_HEARTBEAT",  # session_heartbeat/1.0 (MC-R26), RECORDED, not consumable
     "SPAN",  # span/1.0 (MC-R28), RECORDED, not consumable
