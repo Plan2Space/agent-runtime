@@ -389,4 +389,4 @@ def test_real_arbiter_refuses_an_unproven_peak_so_the_model_stays_unloaded(tmp_p
     ollama = FakeOllama(log)
     arb = GpuArbiter(tmp_path / "a.sqlite", ScriptedSource([40.0] * 50), monitor_required=False)
     out = leased(arb, ollama, wait_s=10)
-    assert out["status"] == "SKIPPED_BUSY" and ollama.calls == []
+    assert out["status"] == "SKIPPED_BUSY" and "not proven" in out["reason"] and ollama.calls == []

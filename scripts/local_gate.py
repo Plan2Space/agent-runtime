@@ -1,6 +1,9 @@
 """Run the local CI gate on one PR.
 
-    python scripts/local_gate.py --root E:/Claude --repo Plan2Space/evidence --pr 54 [--publish]
+    python scripts/local_gate.py --root E:/Claude --repo Plan2Space/evidence --pr 54 [--publish] [--gpu-arbiter-db FILE]
+
+The local model opinion runs only under a lease of the GPU arbiter (--gpu-arbiter-db, default $P2S_GPU_ARBITER_DB);
+without one it is SKIPPED_OFFLINE, and without a lease in a short wait SKIPPED_BUSY. It never changes the verdict.
 
 The clone is <root>/apps/<repo> or, when that does not exist, <root>/<repo> (clones side by side).
 
@@ -31,6 +34,8 @@ def main() -> int:
     ap.add_argument("--tools", type=Path, help="folder with gitleaks and ruby (default: data/runs/p2s-local-gate/tools)")
     ap.add_argument("--model", default=lg.MODEL)
     ap.add_argument("--publish", action="store_true", help=f"post the commit status {lg.CONTEXT}")
+    ap.add_argument("--gpu-arbiter-db", default=os.environ.get(lg.GPU_ARBITER_ENV) or None,
+                    help=f"GPU arbiter SQLite file; the local model runs only under its lease (default: ${lg.GPU_ARBITER_ENV})")
     a = ap.parse_args()
     tmp = a.root / "data" / "runs" / "p2s-local-gate" / "t"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -48,7 +53,8 @@ def main() -> int:
             return 2
         rep = lg.run_gate(pr, a.root, a.tools, token=lambda: lg.gh(["auth", "token"]).stdout.strip())
     diff = (Path(rep["dir"]) / "diff.patch").read_text(encoding="utf-8")
-    ai = lg.double_check(rep, diff, a.model)
+    arbiter, why = lg.open_arbiter(a.gpu_arbiter_db)
+    ai = lg.double_check(rep, diff, a.model, arbiter=arbiter, offline_reason=why)
     rep["status"] = lg.commit_status(rep, ai)
     rep["publish"] = {"published": False, "error": "not requested"}
     if a.publish:

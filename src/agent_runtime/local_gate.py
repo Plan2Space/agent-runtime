@@ -354,8 +354,77 @@ def free_vram_mib() -> int:
 FALLBACK_MODEL = "llama3.1:8b"      # when the 14B does not fit in memory; the report names the model that answered
 
 
-def double_check(rep: dict, diff: str, model: str = MODEL, review: Callable | None = None) -> dict[str, Any]:
-    review = review or review_with_local_model
+# The model only runs under a lease from the GPU arbiter (P2S-GPU-RESOURCE-SAFETY-001): on 2026-12-11 the gate loaded the
+# 14B by itself and starved a leased V-Ray job. No arbiter, or no lease within GPU_WAIT_S: the opinion is skipped, never
+# loaded by other means; the opinion never changes the verdict, so the gate goes on.
+GPU_ARBITER_ENV = "P2S_GPU_ARBITER_DB"
+GPU_OWNER = "local-gate"
+GPU_WORKLOAD = "ollama:local-gate"
+GPU_WAIT_S = 60.0
+GPU_POLL_S = 5.0
+VRAM_MIB = {MODEL: 12000.0, FALLBACK_MODEL: 7000.0}     # declared need, NOT a measured peak
+PROVEN_PEAK: frozenset[str] = frozenset()               # models whose VRAM peak was measured; none yet, so the arbiter
+                                                        # refuses them (unproven peak above the isolated cap) and the
+                                                        # opinion stays SKIPPED_BUSY until a peak is proven (HIGH change)
+
+
+def open_arbiter(db: str | Path | None) -> tuple[Any, str]:
+    """The arbiter on ``db`` (NVML telemetry), or ``(None, reason)``. Building it never loads a model."""
+    if not db:
+        return None, f"no GPU arbiter configured (--gpu-arbiter-db or ${GPU_ARBITER_ENV})"
+    from .gpu import GpuArbiter
+    from .gpu.nvml import NvmlSource
+    try:
+        return GpuArbiter(db, NvmlSource()), ""
+    except Exception as e:      # unreadable file, another GPU's file: no arbiter, no model
+        return None, f"GPU arbiter {db} unusable: {type(e).__name__}: {e}"
+
+
+def unload_model(model: str, post: Callable = _post) -> bool:
+    """``keep_alive: 0`` with no prompt: Ollama drops the model from memory (it does not load one that is not loaded)."""
+    try:
+        post(f"{OLLAMA}/api/generate", {"model": model, "keep_alive": 0}, 60)
+        return True
+    except Exception:           # never hide the error of the review itself
+        return False
+
+
+def review_under_lease(rep: dict, diff: str, model: str, arbiter: Any, *, offline_reason: str = "",
+                       post: Callable = _post, tags: Callable[[], list[str]] = installed_models,
+                       wait_s: float = GPU_WAIT_S, sleep: Callable[[float], None] = time.sleep,
+                       monotonic: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    from .gpu import GpuRefused, gpu_slot
+    base: dict[str, Any] = {"model": model, "risks": []}
+    if arbiter is None:
+        return {**base, "status": "SKIPPED_OFFLINE", "reason": offline_reason or "no GPU arbiter configured"}
+    vram = VRAM_MIB.get(model, VRAM_MIB[MODEL])
+    deadline = monotonic() + wait_s
+    while True:
+        try:
+            with gpu_slot(arbiter, GPU_OWNER, f"{GPU_WORKLOAD}:{model}", vram, peak_proven=model in PROVEN_PEAK,
+                          heartbeat_s=arbiter.lease_seconds / 3) as slot:
+                gpu: dict[str, Any] = {"token": slot.lease.token, "vram_mib": vram}
+                if not slot.still_valid():          # fencing just before the irreversible step: loading the model
+                    return {**base, "status": "SKIPPED_BUSY", "reason": "GPU lease lost before loading", "gpu": gpu}
+                try:
+                    ai = review_with_local_model(rep, diff, model, post=post, tags=tags)
+                finally:
+                    gpu["unloaded"] = unload_model(model, post)     # still under the lease: the VRAM comes back first
+                gpu["lease_lost"] = slot.lost
+                return {**ai, "gpu": gpu}
+        except GpuRefused as e:
+            left = deadline - monotonic()
+            if left <= 0:
+                return {**base, "status": "SKIPPED_BUSY", "reason": f"no GPU lease in {wait_s:.0f} s: {e}",
+                        "gpu": {"refused": list(e.reasons)}}
+            sleep(min(left, max(1.0, e.retry_after_s or GPU_POLL_S), GPU_POLL_S * 6))
+
+
+def double_check(rep: dict, diff: str, model: str = MODEL, review: Callable | None = None, *, arbiter: Any = None,
+                 offline_reason: str = "", **lease_kw: Any) -> dict[str, Any]:
+    if review is None:
+        def review(r: dict, d: str, m: str) -> dict[str, Any]:
+            return review_under_lease(r, d, m, arbiter, offline_reason=offline_reason, **lease_kw)
     ai = review(rep, diff, model)
     if "HTTPError" not in ai.get("reason", ""):
         return ai
