@@ -275,15 +275,19 @@ class FakeArbiter:
 
     lease_seconds = 30.0
 
-    def __init__(self, log, answers=("grant",), valid=True):
+    def __init__(self, log, answers=("grant",), valid=True, broken=None):
         from agent_runtime.gpu import Admission, Lease
         self._Admission, self._Lease = Admission, Lease
-        self.log, self.answers, self.valid, self.asked = log, list(answers), valid, []
+        self.log, self.answers, self.valid, self.asked, self.broken = log, list(answers), valid, [], broken or {}
 
     def request(self, owner, workload, vram_mib, pid, *, peak_proven=False, isolated_benchmark=False):
         self.asked.append({"owner": owner, "workload": workload, "vram_mib": vram_mib, "peak_proven": peak_proven})
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         self.log.append("request")
+        if "request" in self.broken:
+            raise self.broken["request"]
+        if answer == "memory":
+            return self._Admission(False, None, ("GPU_MEMORY_PRESSURE",), "VRAM peak not proven", None)
         if answer == "grant":
             return self._Admission(True, self._Lease("GPU-x", owner, 7, workload, vram_mib, pid, 0, 1), (), "granted")
         return self._Admission(False, None, ("GPU_WAIT",), "GPU held by render (vray)", 2.0)
@@ -292,10 +296,14 @@ class FakeArbiter:
         return lease
 
     def validate(self, lease):
+        if "validate" in self.broken:
+            raise self.broken["validate"]
         return self.valid
 
     def release(self, lease):
         self.log.append("release")
+        if "release" in self.broken:
+            raise self.broken["release"]
 
 
 class FakeOllama:
@@ -347,9 +355,29 @@ def test_lease_granted_after_a_wait_runs_once_then_unloads_and_releases():
 
 def test_model_is_unloaded_and_lease_released_even_when_the_call_raises():
     log = []
-    with pytest.raises(RuntimeError):
-        leased(FakeArbiter(log), FakeOllama(log, chat=RuntimeError("boom")))
+    out = leased(FakeArbiter(log), FakeOllama(log, chat=RuntimeError("boom")))
+    assert out["status"] == "SKIPPED_OFFLINE" and "RuntimeError" in out["reason"]   # the opinion never kills the gate
     assert log == ["request", "chat", "unload", "release"]
+
+
+@pytest.mark.parametrize("where", ["request", "validate", "release"])
+def test_arbiter_error_degrades_instead_of_killing_the_gate(where):
+    import sqlite3
+    log = []
+    ollama = FakeOllama(log)
+    out = leased(FakeArbiter(log, broken={where: sqlite3.OperationalError("database is locked")}), ollama)
+    assert out["status"].startswith("SKIPPED") and "OperationalError" in out["reason"]
+    if where != "release":
+        assert ollama.calls == []
+
+
+def test_refusal_that_waiting_cannot_fix_gives_up_at_once():
+    log = []
+    slept = []
+    arb = FakeArbiter(log, answers=("memory",))
+    out = lg.double_check(report("PASS"), "+x", arbiter=arb, post=FakeOllama(log), sleep=slept.append,
+                          monotonic=iter([0.0] * 5).__next__)     # a loop that never gives up fails here instead of hanging
+    assert out["status"] == "SKIPPED_BUSY" and len(arb.asked) == 1 and slept == []
 
 
 def test_offline_model_server_is_unloaded_too():
@@ -377,6 +405,8 @@ def test_fallback_model_takes_its_own_lease():
 def test_unreadable_arbiter_db_is_offline(tmp_path):
     arb, reason = lg.open_arbiter(None)
     assert arb is None and "arbiter" in reason
+    arb, reason = lg.open_arbiter(tmp_path / "typo" / "arbiter.sqlite")
+    assert arb is None and "does not exist" in reason and not (tmp_path / "typo").exists()
     (tmp_path / "bad.sqlite").write_text("not a database")
     arb, reason = lg.open_arbiter(tmp_path / "bad.sqlite")
     assert arb is None and "DatabaseError" in reason
