@@ -153,9 +153,9 @@ def engine_root(tmp_path):
 class ProofAwareArbiter(GpuArbiter):
     """Stands in for an arbiter that holds a proof of the loop's peaks. The loop itself declares none."""
 
-    def request(self, *args, **kw):
-        kw["peak_proven"] = True
-        return super().request(*args, **kw)
+    @staticmethod
+    def _covered(known, declared):
+        return True
 
 
 @pytest.fixture
