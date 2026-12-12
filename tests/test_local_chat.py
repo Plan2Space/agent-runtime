@@ -23,9 +23,9 @@ class ChatOllama:
     ``digests`` and ``blobs`` say which names share a manifest digest or a weights file."""
 
     def __init__(self, *, loaded=None, reply=None, vram_on_load=0, context_length=NUM_CTX, evicts=(), show=None,
-                 endpoint="127.0.0.1:11434", digests=None, blobs=None, ps_drop=(), chat_error=None):
+                 endpoint="127.0.0.1:11434", digests=None, blobs=None, ps_drop=(), chat_error=None, demotes=None):
         self.digests, self.blobs, self.ps_drop = dict(digests or {}), dict(blobs or {}), ps_drop
-        self.chat_error = chat_error
+        self.chat_error, self.demotes = chat_error, dict(demotes or {})    # name -> size_vram after the chat
         self.loaded = dict(loaded or {})            # name -> size_vram
         self.reply = reply if reply is not None else {"role": "assistant", "content": "Tudo bem!"}
         self.vram_on_load, self.context_length, self.evicts = vram_on_load, context_length, evicts
@@ -52,6 +52,7 @@ class ChatOllama:
             raise self.chat_error
         for name in self.evicts:
             self.loaded.pop(name, None)
+        self.loaded.update(self.demotes)
         self.loaded[payload["model"]] = self.vram_on_load
         return {"message": self.reply}
 
@@ -137,7 +138,7 @@ def test_another_models_eviction_is_reported_with_the_answer_not_instead_of_it(t
     ollama = ChatOllama(loaded={"qwen3:14b": 9_000_000_000}, evicts=("qwen3:14b",))
     rec = chat(tmp_path, ollama).reply("c1", HELLO)
     assert rec["status"] == "COMPLETED" and rec["reply"]["content"] == "Tudo bem!"
-    assert rec["warnings"] == [{"code": "OTHER_MODEL_LEFT", "models": ["qwen3:14b"]}]
+    assert rec["warnings"] == [{"code": "OTHER_MODEL_LEFT", "models": ["qwen3:14b"], "was_on_gpu": ["qwen3:14b"]}]
     assert rec["others_before"] == {"qwen3:14b": 9_000_000_000} and rec["others_after"] == {}
 
 
@@ -260,3 +261,22 @@ def test_the_http_client_keeps_the_server_reason_of_a_refusal(monkeypatch):
         srv.shutdown()
         srv.server_close()
     assert "exceeds the available context size" in e.value.message
+
+
+def test_a_model_that_left_from_the_cpu_is_not_said_to_have_been_on_the_gpu(tmp_path):                  # (c)
+    ollama = ChatOllama(loaded={"qwen3:14b": 0}, evicts=("qwen3:14b",))
+    rec = chat(tmp_path, ollama).reply("c1", HELLO)
+    assert rec["warnings"] == [{"code": "OTHER_MODEL_LEFT", "models": ["qwen3:14b"], "was_on_gpu": []}]
+
+
+@pytest.mark.parametrize("after", [0, 8_999_999_999])
+def test_another_model_pushed_off_the_gpu_is_reported_though_it_stayed_loaded(tmp_path, after):          # (c)
+    ollama = ChatOllama(loaded={"qwen3:14b": 9_000_000_000}, demotes={"qwen3:14b": after})
+    rec = chat(tmp_path, ollama).reply("c1", HELLO)
+    assert rec["status"] == "COMPLETED"
+    assert rec["warnings"] == [{"code": "OTHER_MODEL_OFF_GPU", "models": ["qwen3:14b"]}]
+
+
+def test_another_model_that_gained_vram_is_not_a_warning(tmp_path):                                      # (c)
+    ollama = ChatOllama(loaded={"qwen3:14b": 5_000}, demotes={"qwen3:14b": 6_000})
+    assert chat(tmp_path, ollama).reply("c1", HELLO)["warnings"] == []

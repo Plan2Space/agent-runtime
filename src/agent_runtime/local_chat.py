@@ -12,7 +12,8 @@ Guards:
   with other options would make Ollama reload it and take the GPU from its owner. "The same model" is the same name, the
   same manifest digest or the same weights file (a derived tag). Nothing here ever unloads a model. This detects and
   does not prevent: another model that disappears from ``/api/ps`` during the chat (evicted, or its ``keep_alive`` ran
-  out) comes back as a warning (``OTHER_MODEL_LEFT``) next to the answer;
+  out) comes back as a warning (``OTHER_MODEL_LEFT``, with ``was_on_gpu``), and one that stayed but holds less VRAM as
+  ``OTHER_MODEL_OFF_GPU``. A warning does not fail the turn: THE CONSUMER MUST READ ``warnings`` in the record;
 - a ``/api/ps`` entry without ``size_vram`` or ``digest`` is ``PS_INCOMPLETE``, never read as zero;
 - ``truncate: false``: a history larger than ``num_ctx`` is ``CONTEXT_OVERFLOW``, never cut in silence;
 - (d) LOCAL_ONLY: a literal loopback endpoint, a tagged non-cloud model name, ``/api/show`` with no remote host.
@@ -168,7 +169,11 @@ class LocalChat:
                                                      f"{rec['model']['context_length']}")
         gone = sorted(set(rec["others_before"]) - set(rec["others_after"]))
         if gone:                    # detected, not prevented; it may only be its keep_alive running out
-            rec["warnings"].append({"code": "OTHER_MODEL_LEFT", "models": gone})
+            rec["warnings"].append({"code": "OTHER_MODEL_LEFT", "models": gone,
+                                    "was_on_gpu": [n for n in gone if rec["others_before"][n] > 0]})
+        demoted = sorted(n for n, v in rec["others_after"].items() if v < rec["others_before"].get(n, 0))
+        if demoted:                 # still loaded, but with less of it on the GPU
+            rec["warnings"].append({"code": "OTHER_MODEL_OFF_GPU", "models": demoted})
         message = answer.get("message") or {}
         if message.get("tool_calls"):
             raise LocalOnlyError("CHAT_TOOL_CALL_REFUSED", "the chat mode has no tools; the model called one")
