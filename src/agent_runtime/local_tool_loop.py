@@ -116,14 +116,13 @@ class FixturePlan:
 class LeasePlan:
     """VRAM asked of the arbiter per workload, and where those numbers come from (recorded as given).
 
-    ``peak_proven`` is the caller's declaration to the arbiter (GPU-R06): without it the arbiter admits an unproven
-    peak only as an isolated benchmark. ``basis`` says what backs the numbers (which fixture was measured, or that
-    they are an estimate); nothing here checks it."""
+    There is deliberately no way to declare a peak proven here (GPU-R06): a number typed by the caller is not proof,
+    so every lease is asked as unproven and the arbiter decides. ``basis`` says what backs the numbers (which fixture
+    was measured, or that they are an estimate); nothing here checks it."""
     ollama_mib: float
     build_mib: float
     render_mib: float
     basis: str
-    peak_proven: bool = False
 
     def __post_init__(self) -> None:
         for name in ("ollama_mib", "build_mib", "render_mib"):
@@ -307,7 +306,6 @@ class LocalToolLoop:
             stack = ExitStack()
             try:
                 slot = stack.enter_context(gpu_slot(self.arbiter, self.owner, workload, mib,
-                                                    peak_proven=self.leases.peak_proven,
                                                     heartbeat_s=self.heartbeat_s))
                 break
             except GpuRefused as exc:
@@ -593,8 +591,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--lease-build", required=True, type=float)
     ap.add_argument("--lease-render", required=True, type=float)
     ap.add_argument("--lease-basis", required=True, help="what backs the lease sizes (measured fixture or estimate)")
-    ap.add_argument("--peak-proven", action="store_true",
-                    help="declare to the arbiter that these peaks are proven (GPU-R06); off by default")
     ap.add_argument("--tools-sha256", help="refuse if the engine's tool definitions hash differently")
     a = ap.parse_args(argv)
     arbiter, why = open_arbiter(a.gpu_arbiter_db)
@@ -607,7 +603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         loop = LocalToolLoop(
             arbiter=arbiter, ollama=OllamaHttp(a.ollama), engine=EngineCli(a.engine_root, python=a.engine_python),
             engine_root=a.engine_root, model=a.model, num_ctx=a.num_ctx, fixtures=DEFAULT_FIXTURES,
-            leases=LeasePlan(a.lease_ollama, a.lease_build, a.lease_render, a.lease_basis, peak_proven=a.peak_proven),
+            leases=LeasePlan(a.lease_ollama, a.lease_build, a.lease_render, a.lease_basis),
             record_dir=a.record_dir, owner=f"local-tool-loop:{a.session}", tools_sha256=a.tools_sha256)
     except (LocalOnlyError, ValueError, OSError) as exc:
         error = ({"code": exc.code, "message": exc.message} if isinstance(exc, LocalOnlyError)

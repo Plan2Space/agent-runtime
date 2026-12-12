@@ -150,14 +150,22 @@ def engine_root(tmp_path):
     return root
 
 
+class ProofAwareArbiter(GpuArbiter):
+    """Stands in for an arbiter that holds a proof of the loop's peaks. The loop itself declares none."""
+
+    def request(self, *args, **kw):
+        kw["peak_proven"] = True
+        return super().request(*args, **kw)
+
+
 @pytest.fixture
 def arb(tmp_path):
-    return GpuArbiter(tmp_path / "g.sqlite", Source(), lease_s=30.0, monitor_required=False, hold_settle_s=0.0)
+    return ProofAwareArbiter(tmp_path / "g.sqlite", Source(), lease_s=30.0, monitor_required=False, hold_settle_s=0.0)
 
 
 PLAN = FixturePlan("plan_alt_5x3_e3a", FIXTURE, SPEC, CAMS)
 LEASES = LeasePlan(ollama_mib=6000.0, build_mib=3000.0, render_mib=9000.0,
-                   basis="test: declared, not measured", peak_proven=True)
+                   basis="test: declared, not measured")
 
 
 def loop(arb, engine_root, tmp_path, ollama, engine=None, **kw):
@@ -414,7 +422,7 @@ def test_the_lease_plan_must_say_where_its_numbers_come_from():
 
 # ------------------------------------------------------------------------------------------------------- GPU
 def test_a_permanent_refusal_is_a_typed_error_and_nothing_runs(arb, engine_root, tmp_path):
-    big = LeasePlan(ollama_mib=99999.0, build_mib=3000.0, render_mib=9000.0, basis="test", peak_proven=True)
+    big = LeasePlan(ollama_mib=99999.0, build_mib=3000.0, render_mib=9000.0, basis="test")
     ollama = FakeOllama([call("build_room", fixture_path=FIXTURE)])
     lp, engine = loop(arb, engine_root, tmp_path, ollama, leases=big)
     rec = lp.run_session("s1", [BUILD])
@@ -564,6 +572,7 @@ def test_ollama_http_talks_to_loopback_only(monkeypatch):
 def test_ollama_http_refuses_a_redirect():
     class Redirect(_Handler):
         def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))     # unread body: Windows may reset the reply
             self.send_response(307)
             self.send_header("Location", "https://example.invalid/api/chat")
             self.send_header("Content-Length", "0")
@@ -584,12 +593,13 @@ def test_the_module_never_imports_a_cloud_client():
         assert f"import {name}" not in src and f"from {name}" not in src
 
 
-def test_an_unproven_peak_is_refused_by_the_arbiter_not_by_this_module(arb, engine_root, tmp_path):
-    unproven = LeasePlan(ollama_mib=6000.0, build_mib=3000.0, render_mib=9000.0, basis="estimate")
-    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([]), leases=unproven)
+def test_the_loop_declares_no_proven_peak_so_the_real_arbiter_refuses(engine_root, tmp_path):
+    real = GpuArbiter(tmp_path / "real.sqlite", Source(), lease_s=30.0, monitor_required=False, hold_settle_s=0.0)
+    ollama = FakeOllama([])
+    lp, _ = loop(real, engine_root, tmp_path, ollama)
     rec = lp.run_session("s1", [BUILD])
     assert rec["error"]["code"] == "GPU_REFUSED" and "not proven" in rec["error"]["message"]
-    assert rec["lease_plan"]["peak_proven"] is False
+    assert "peak_proven" not in rec["lease_plan"] and not [n for n, _ in ollama.calls if n == "chat"]
 
 
 def test_a_lease_that_is_no_longer_valid_stops_before_the_model_loads(arb, engine_root, tmp_path, monkeypatch):
@@ -722,9 +732,9 @@ def test_the_grandchild_is_gone_after_an_engine_timeout(tmp_path, tree):        
     done = ltl.run_engine([sys.executable, "-c", tree.code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
     assert len(tree.pids()) == 2 and not done.kill_failed
     for pid in tree.pids():                                 # what kill_failed=False claims, checked against the OS
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
-                             check=False).stdout
-        assert str(pid) not in out                          # the grandchild (a SketchUp, say) is gone too
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True,
+                             check=False).stdout           # bytes: tasklist writes the OEM code page
+        assert out and str(pid).encode() not in out         # the grandchild (a SketchUp, say) is gone too
 
 
 def test_a_tree_that_could_not_be_killed_is_its_own_code_and_the_gpu_is_not_handed_on(arb, engine_root, tmp_path):
@@ -747,22 +757,12 @@ def test_a_lease_lost_during_the_only_build_fails_the_session(arb, engine_root, 
     assert rec["error"]["code"] == "LEASE_LOST" and rec["leases"][-1]["lost"] is True
 
 
-@pytest.mark.parametrize("flag, proven", [([], False), (["--peak-proven"], True)])
-def test_the_cli_declares_no_proven_peak_unless_asked(tmp_path, monkeypatch, flag, proven):              # B7
-    seen = {}
-
-    class Capture:
-        def __init__(self, **kw):
-            seen.update(kw)
-
-        def run_session(self, sid, prompts):
-            return {"status": "COMPLETED", "error": None}
-    monkeypatch.setattr(ltl, "LocalToolLoop", Capture)
-    monkeypatch.setattr("agent_runtime.local_gate.open_arbiter", lambda db: (object(), ""))
-    rc = ltl.main(["--session", "s1", "--prompt", "x", "--engine-root", str(tmp_path), "--record-dir", str(tmp_path),
-                   "--model", MODEL, "--num-ctx", "8192", "--gpu-arbiter-db", "x", "--lease-ollama", "6000",
-                   "--lease-build", "3000", "--lease-render", "9000", "--lease-basis", "estimate", *flag])
-    assert rc == 0 and seen["leases"].peak_proven is proven
+def test_the_cli_has_no_flag_to_declare_a_peak_proven(tmp_path, capsys):                               # B7, GPU-R06
+    with pytest.raises(SystemExit) as exc:
+        ltl.main(["--session", "s1", "--prompt", "x", "--engine-root", str(tmp_path), "--record-dir", str(tmp_path),
+                  "--model", MODEL, "--num-ctx", "8192", "--gpu-arbiter-db", "x", "--lease-ollama", "6000",
+                  "--lease-build", "3000", "--lease-render", "9000", "--lease-basis", "estimate", "--peak-proven"])
+    assert exc.value.code == 2 and "--peak-proven" in capsys.readouterr().err
 
 
 def _cli(tmp_path, **over):
