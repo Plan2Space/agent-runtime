@@ -1,13 +1,15 @@
 # AGENTS.md — agent-runtime
 
-Instruções para qualquer agente de código (Codex CLI, Claude Code, outros).
+Instruções para qualquer agente de código (Claude Code, outros).
+O Codex foi aposentado em 2026-12-11 ([ADR 0005](docs/adr/0005-codex-retired.md)); seus fatos antigos
+continuam legíveis.
 
 **Regras deste repositório:** [CLAUDE.md](CLAUDE.md). Elas valem para qualquer agente, não só para o Claude.
 
-Regras comuns do Plan2Space, iguais para Claude Code e Codex, numa fonte só (não copiadas aqui):
+Regras comuns do Plan2Space, iguais para todo agente de código, numa fonte só (não copiadas aqui):
 
-- **Papéis, worktree, risco e `APROVADO <RISCO> <sha40>`, Board, Frente `CODEX`, dono da tarefa pelos fatos do
-  agent-runtime:** `Plan2Space/engineering-specs` → `plan2space/P2S-SESSION-OPERATING-MODEL.md` §12
+- **Papéis, worktree, risco e `APROVADO <RISCO> <sha40>`, Board, Frente `CODEX` (aposentada em 2026-12-11),
+  dono da tarefa pelos fatos do agent-runtime:** `Plan2Space/engineering-specs` → `plan2space/P2S-SESSION-OPERATING-MODEL.md` §12
   (sempre pelo SHA do `main` do engineering-specs).
 - **SPECs:** `Plan2Space/engineering-specs`, mapa `<produto>/README.md`, sempre por SHA.
 - **Skills e contrato de ownership:** `Plan2Space/claude-engineering-skills` (`catalog/skills.json`,
