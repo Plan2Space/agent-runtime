@@ -158,14 +158,20 @@ def _agent_bar_next(c: Ctx) -> list[Step]:
     out: list[Step] = []
     venv = c.tmp / "venv-bridge"
     py = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    env = {"UV_PROJECT_ENVIRONMENT": str(venv), "UV_PYTHON": "3.12"}
     if any(f.startswith("bridge/") and (f.endswith(".py") or f == "bridge/pyproject.toml") for f in c.tree):
-        env = {"UV_PROJECT_ENVIRONMENT": str(venv), "UV_PYTHON": "3.12"}
         uv = ["--directory", "bridge"]
         out += [Step("uv lock --check (bridge)", ["uv", "lock", "--check", *uv], env=env),
                 Step("uv sync (bridge)", ["uv", "sync", "--locked", "--extra", "dev", *uv], env=env),
                 Step("ruff (bridge)", ["uv", "run", *uv, "ruff", "check", "--no-cache", "."], env=env),
                 Step("pytest (bridge)", ["uv", "run", *uv, "pytest", "-q", "-p", "no:cacheprovider", "--basetemp",
                                          str(c.tmp / "ptb")], "pytest", 3600, env)]
+    # "ruff (bridge)" sees bridge/ only. Other Python gets the bridge's locked ruff and rules; in a tree without the
+    # bridge project the step fails, which is better than passing unlinted.
+    outside = sorted(f"../{f}" for f in c.tree if f.endswith(".py") and not f.startswith("bridge/"))
+    if outside:
+        out.append(Step("ruff (outside bridge)", ["uv", "run", "--directory", "bridge", "ruff", "check", "--no-cache",
+                                                  "--config", "pyproject.toml", *outside], env=env))
     if "package-lock.json" in c.tree:
         out.append(Step("npm ci", ["npm", "ci", "--no-audit", "--no-fund"]))
     if "package.json" in c.tree or any(f.endswith(".js") and f.startswith(("src/", "tests/")) for f in c.tree):
