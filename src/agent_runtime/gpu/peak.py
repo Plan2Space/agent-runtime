@@ -13,9 +13,10 @@ caller one NVML sample at a time:
 4. ``observe_post()`` after the unload: the post baseline (median of ``BASE_SAMPLES``). The VRAM must come back to
    the pre baseline (GPU-R07, tolerance ``RECOVERY_TOLERANCE_MIB``).
 
-``finish()`` is ``PROVEN`` only with: steady pre baseline, load confirmed (model, digest and context in /api/ps),
+``finish()`` is ``PROVEN`` only with: steady pre and post baselines, load confirmed (model, digest and context in /api/ps),
 workload completed, at least ``MIN_LOAD_SAMPLES``, post baseline back, and a positive delta. The delta is
-``peak - min(pre, post)``: a desktop that gave memory back meanwhile can only raise it, never hide part of the peak.
+``peak - min(pre, post, lowest load sample)``: a desktop that gave memory back meanwhile (by up to
+``RECOVERY_TOLERANCE_MIB`` before the probe is INVALID) can only raise the delta, never hide part of the peak.
 Anything else is ``FAILED`` (nothing reliable was measured), ``INVALID`` (contaminated: VRAM fell below the baseline,
 did not come back, or the baseline was unsteady), ``OOM`` or one of the ``ABORTED_*`` verdicts.
 
@@ -123,6 +124,7 @@ class PeakMeter:
         self._prev: float | None = None
         self._step: float | None = None
         self._peak: float | None = None
+        self._low: float | None = None
         self._temp: float | None = None
         self._n = 0
         self._loaded = self._done = self._stopped = False
@@ -159,7 +161,11 @@ class PeakMeter:
 
     # ---- phase 2: load ---------------------------------------------------------------------------------
     def confirm_loaded(self, ps_models: Iterable[Mapping]) -> bool:
-        """The /api/ps ``models`` list: the probed model must be there with the key's digest and context."""
+        """``ps_models`` is the ``models`` list of Ollama's ``GET /api/ps``. Loaded means one entry whose ``name`` equals
+        ``key.model`` exactly, whose ``digest`` equals the full sha256 ``key.digest`` and whose ``context_length``
+        equals ``key.num_ctx``. Only those three are checked against the system; the other key fields (driver,
+        Ollama version, flash-attn, KV type, num_parallel, num_batch, workload hash) are the caller's declaration.
+        A mismatch aborts the probe as FAILED (cancel, then unload)."""
         for m in ps_models:
             if (m.get("name") == self._key.model and m.get("digest") == self._key.digest
                     and int(m.get("context_length") or 0) == self._key.num_ctx):
@@ -188,6 +194,7 @@ class PeakMeter:
             self._step = used - self._prev
         self._prev = used
         self._peak = used if self._peak is None else max(self._peak, used)
+        self._low = used if self._low is None else min(self._low, used)
         if sample.temp_c is not None:
             self._temp = sample.temp_c if self._temp is None else max(self._temp, sample.temp_c)
             if sample.temp_c >= NO_INCREASE_C:
@@ -266,7 +273,7 @@ class PeakMeter:
     def finish(self) -> PeakRecord:
         post = statistics.median(self._post) if len(self._post) >= BASE_SAMPLES else None
         recovered = post is not None and self._base is not None and post <= self._base + RECOVERY_TOLERANCE_MIB
-        low = None if self._base is None else (self._base if post is None else min(self._base, post))
+        low = None if self._base is None else min(v for v in (self._base, post, self._low) if v is not None)
         delta = None if self._peak is None or low is None else self._peak - low
         verdict, detail = self._verdict, self._detail
         if verdict is None:
@@ -289,6 +296,9 @@ class PeakMeter:
             return Verdict.FAILED, f"{self._n} load samples, {MIN_LOAD_SAMPLES} needed"
         if post is None:
             return Verdict.FAILED, f"post baseline missing ({len(self._post)} of {BASE_SAMPLES} samples)"
+        spread = max(self._post) - min(self._post)
+        if spread > BASE_SPREAD_MIB:
+            return Verdict.INVALID, f"post baseline unsteady: spread {spread:.0f} MiB > {BASE_SPREAD_MIB:.0f}"
         if not recovered:
             return Verdict.INVALID, (f"VRAM did not come back: post {post:.0f} MiB vs pre {self._base:.0f} "
                                      f"(tolerance {RECOVERY_TOLERANCE_MIB:.0f}, GPU-R07)")
@@ -298,4 +308,4 @@ class PeakMeter:
                                 f"largest step {self._step or 0:.0f} MiB, largest gap {self._max_gap / NS_PER_S:.1f} s")
 
 
-__all__ = ["MAX_PROBE_S", "PeakMeter", "PeakRecord", "ProbeKey", "Verdict"]
+__all__ = ["MAX_PROBE_S", "MIN_LOAD_SAMPLES", "PeakMeter", "PeakRecord", "ProbeKey", "Verdict"]

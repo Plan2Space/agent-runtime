@@ -26,14 +26,24 @@ APPROVAL = "APROVADO HIGH " + "a" * 40
 
 
 class Clock:
+    """Monotonic clock plus a wall clock that keeps running across a simulated reboot (monotonic back to ~0)."""
+
     def __init__(self):
         self.ns = 1_000 * NS_PER_S
+        self.wall_offset = 1_765_500_000 * NS_PER_S
 
     def __call__(self):
         return self.ns
 
+    def wall(self):
+        return self.wall_offset + self.ns
+
     def advance(self, seconds):
         self.ns += int(seconds * NS_PER_S)
+
+    def reboot(self, down_s=60.0):
+        self.wall_offset += self.ns + int(down_s * NS_PER_S) - 5 * NS_PER_S
+        self.ns = 5 * NS_PER_S
 
 
 class Source:
@@ -61,8 +71,9 @@ def key(**kw) -> ProbeKey:
 @pytest.fixture
 def world(tmp_path):
     clock, src, events = Clock(), Source(), []
-    arb = GpuArbiter(tmp_path / "gpu.sqlite", src, clock_ns=clock, lease_s=30, alive=lambda pid: pid == 111,
-                     on_event=lambda name, data: events.append((name, data)), monitor_required=False, hold_settle_s=0.0)
+    arb = GpuArbiter(tmp_path / "gpu.sqlite", src, clock_ns=clock, wall_ns=clock.wall, lease_s=30,
+                     alive=lambda pid: pid == 111, on_event=lambda name, data: events.append((name, data)),
+                     monitor_required=False, hold_settle_s=0.0, boot=lambda: None)
     return arb, src, clock, events
 
 
@@ -70,8 +81,8 @@ def probe(arb, vram=10000.0, k=None, **kw):                                 # <=
     return arb.request("f1a-peak", "ollama-inference", vram, 111, peak_probe=k or key(), **kw)
 
 
-def approve(arb, k=None, **kw):
-    arb.approve_probe(k or key(), approval_ref=APPROVAL, approved_by="felipe", **kw)
+def approve(arb, k=None, ref=APPROVAL, **kw):
+    arb.approve_probe(k or key(), approval_ref=ref, approved_by="felipe", **kw)
 
 
 # ------------------------------------------------------------------------------------------------ admission
@@ -471,8 +482,11 @@ def test_records_are_append_only_and_keep_the_r13_fields(world):
                 db.execute(sql)
 
 
+_REFS = iter("0123456789")
+
+
 def records(arb, src, clock, peaks):
-    approve(arb, max_attempts=len(peaks), cooldown_s=0)
+    approve(arb, max_attempts=10, cooldown_s=0, ref="APROVADO HIGH " + next(_REFS) * 40)
     for p in peaks:
         adm = probe(arb)
         assert adm.granted, adm.detail
@@ -512,3 +526,131 @@ def test_a_proven_peak_expires(world):
     assert arb.proven_peak(key()) is not None
     clock.advance(31 * 86400)
     assert arb.proven_peak(key()) is None
+
+
+# ------------------------------------------------------------------------------------------------ review round 2
+def test_one_lease_records_one_probe_and_proven_peak_counts_distinct_probes(world):           # N1
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    arb.record_peak(lease, rec, run_id="r1")
+    with pytest.raises(PermissionError):
+        arb.record_peak(lease, rec, run_id="r1-again")
+    assert len(arb.peak_records(key())) == 1 and arb.proven_peak(key()) is None
+
+
+@pytest.mark.parametrize("bad", [{"samples": 0}, {"peak_delta_mib": -5.0}, {"peak_delta_mib": None},
+                                 {"load_confirmed": False}, {"workload_completed": False}, {"vram_recovered": False},
+                                 {"baseline_post_mib": None}])
+def test_an_incoherent_proven_record_is_refused_by_the_arbiter(world, bad):                     # N2
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    with pytest.raises(ValueError):
+        arb.record_peak(lease, rec.__class__(**{**rec.__dict__, **bad}), run_id="r1")
+
+
+def test_a_later_oom_or_invalid_probe_revokes_earlier_proven_ones(world):                       # N2
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    assert arb.proven_peak(key()) is not None
+    approve(arb, max_attempts=1, cooldown_s=0, ref="APROVADO HIGH " + "b" * 40)
+    adm = probe(arb)
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    m.oom("CUDA error: out of memory")
+    arb.record_peak(adm.lease, m.finish(), run_id="oom")
+    assert arb.proven_peak(key()) is None
+
+
+def test_the_ttl_and_the_cooldown_use_the_wall_clock_across_a_reboot(world):                    # N3
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    clock.reboot()                                                        # monotonic restarts near zero
+    assert arb.proven_peak(key()) is not None
+    clock.advance(31 * 86400)
+    assert arb.proven_peak(key()) is None
+    approve(arb, max_attempts=3, cooldown_s=900, ref="APROVADO HIGH " + "c" * 40)
+    first = probe(arb)
+    assert first.granted
+    arb.release(first.lease)
+    clock.advance(1)
+    arb.tick()                                                            # the hold of that lease settles before the reboot
+    clock.reboot()
+    again = probe(arb)
+    assert not again.granted and "cooling down" in again.detail
+
+
+def test_records_carry_the_real_wall_clock(tmp_path):                                           # N3, real clock
+    import time
+    src, clock = Source(), Clock()
+    arb = GpuArbiter(tmp_path / "gpu.sqlite", src, clock_ns=clock, lease_s=30, alive=lambda pid: pid == 111,
+                     monitor_required=False, hold_settle_s=0.0)
+    approve(arb)
+    before = time.time_ns()
+    lease = probe(arb).lease
+    arb.record_peak(lease, clean_probe(src, clock), run_id="r1")
+    after = time.time_ns()
+    assert before <= arb.peak_records(key())[0]["measured_wall_ns"] <= after
+
+
+def test_reapproving_keeps_attempts_and_cooldown_and_history(world):                            # N4
+    arb, _, clock, _ = world
+    approve(arb, max_attempts=1, cooldown_s=900)
+    adm = probe(arb)
+    arb.release(adm.lease)
+    with pytest.raises(ValueError):
+        approve(arb, max_attempts=1, cooldown_s=900)                      # same reference twice
+    approve(arb, max_attempts=2, cooldown_s=900, ref="APROVADO HIGH " + "d" * 40)
+    clock.advance(10)
+    again = probe(arb)
+    assert not again.granted and "cooling down" in again.detail          # the cooldown survives the new approval
+    clock.advance(900)
+    assert probe(arb).granted                                             # a new reference is a new budget
+    assert len(arb.probe_approvals(key())) == 2
+
+
+def test_a_dip_below_the_baseline_cannot_shrink_the_delta(world):                               # N6
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    assert load(m, src, clock, [1900.0] + [4000.0] * 4 + [10900.0] + [6000.0] * 5)  # 400 below, within tolerance
+    m.workload_done()
+    m.stop()
+    base(m, src, clock, post=True)
+    rec = m.finish()
+    assert rec.verdict is Verdict.PROVEN and rec.peak_delta_mib == 9000.0   # 10900 - 1900, not 10900 - 2300
+
+
+def test_an_unsteady_post_baseline_is_invalid(world):                                           # N10
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    load(m, src, clock, [4000.0] * 5 + [10900.0] + [6000.0] * 5)
+    m.workload_done()
+    m.stop()
+    for used in (2300.0, 2300.0, 2700.0, 2300.0, 2300.0):
+        src.used = used
+        m.observe_post()
+        clock.advance(0.5)
+    rec = m.finish()
+    assert rec.verdict is Verdict.INVALID and "post baseline unsteady" in rec.detail
+
+
+def test_a_probe_cannot_also_declare_its_peak_proven(world):                                    # N12
+    arb, _, _, _ = world
+    approve(arb)
+    with pytest.raises(ValueError):
+        probe(arb, peak_proven=True)
+
+
+def test_an_approval_allows_at_most_ten_attempts(world):                                        # N12
+    arb, _, _, _ = world
+    with pytest.raises(ValueError):
+        approve(arb, max_attempts=11)
