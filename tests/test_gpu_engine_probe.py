@@ -192,6 +192,7 @@ def test_an_error_while_watching_kills_the_child_and_is_recorded(tmp_path):
         return set(m.running)
     out = m.run(processes=processes)
     assert out["verdict"] == "FAILED" and "tasklist broke" in out["detail"] and m.killed == 1, out
+    assert "; " in out["detail"]                                  # the meter's own detail is kept too
 
 
 def test_an_interrupted_probe_kills_the_child(tmp_path):
@@ -235,11 +236,12 @@ def test_without_an_approval_nothing_runs(tmp_path):
     assert out["status"] == "REFUSED" and "approval" in out["detail"] and m.commands == [], out
 
 
-def test_an_engine_opened_while_the_lease_was_granted_stops_the_probe(tmp_path):
+def test_an_engine_opened_while_the_lease_was_granted_stops_the_probe_and_is_recorded(tmp_path):
     m = Machine(tmp_path)
     answers = [set(), {"vray.exe"}]
     out = m.run(processes=lambda: answers.pop(0))
-    assert out["status"] == "REFUSED" and "while the lease" in out["detail"] and m.commands == [], out
+    assert out["verdict"] == "FAILED" and "while the lease" in out["detail"] and m.commands == [], out
+    assert m.records() == ["FAILED"]
 
 
 def test_the_command_line_exits_2_on_a_key_it_cannot_read(tmp_path, capsys):
@@ -249,3 +251,14 @@ def test_the_command_line_exits_2_on_a_key_it_cannot_read(tmp_path, capsys):
     rc = ep.main(["--keys", str(keys), "--key-id", "x", "--ceiling-mib", "1", "--gpu-arbiter-db", "d",
                   "--engine-repo", ".", "--engine-python", "p", "--out-dir", "o"])
     assert rc == 2 and json.loads(capsys.readouterr().out)["status"] == "REFUSED"
+
+
+def test_a_telemetry_failure_after_the_grant_is_recorded_not_lost(tmp_path, monkeypatch):
+    m = Machine(tmp_path)
+
+    def broken(*args):
+        raise OSError("nvml went away")
+    monkeypatch.setattr(ep, "_measure", broken)
+    out = m.run()
+    assert out["status"] == "RECORDED" and out["verdict"] == "FAILED" and "nvml went away" in out["detail"], out
+    assert m.records() == ["FAILED"] and m.commands == []

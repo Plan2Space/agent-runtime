@@ -135,17 +135,26 @@ def run_probe(arbiter, source, key: EngineKey, job: dict, *, repo: Path, python:
             raise Refused(f"could not check this machine: {type(exc).__name__}: {exc}") from exc
         with gpu_slot(arbiter, OWNER, f"peak-probe:engine-{key.kind}", ceiling_mib, peak_probe=key,
                       heartbeat_s=arbiter.lease_seconds / 3) as slot:
-            if busy := processes():
-                raise Refused(f"started while the lease was being granted: {', '.join(sorted(busy))}")
-            cmd = _command(key, job, repo, python, out_dir, run_id)
-            record = _measure(slot, _Tap(source), key, job, cmd, repo, out_dir / run_id, out_dir / f"{run_id}.log",
-                              ceiling_mib, max_s, processes, start, kill, clock_ns, sleep)
+            try:                              # the grant spent an attempt: whatever happens now is recorded
+                if busy := processes():
+                    raise RuntimeError(f"started while the lease was being granted: {', '.join(sorted(busy))}")
+                cmd = _command(key, job, repo, python, out_dir, run_id)
+                record = _measure(slot, _Tap(source), key, job, cmd, repo, out_dir / run_id,
+                                  out_dir / f"{run_id}.log", ceiling_mib, max_s, processes, start, kill, clock_ns, sleep)
+            except Exception as exc:                                            # noqa: BLE001 - recorded, not lost
+                record = _unmeasured(source, clock_ns, key, ceiling_mib, f"{type(exc).__name__}: {exc}")
             arbiter.record_peak(slot.lease, record, run_id=run_id)
     except (Refused, GpuRefused) as exc:
         return {**out, "detail": str(exc)}
     return {**out, "status": "RECORDED", "run_id": run_id, "verdict": record.verdict.value, "detail": record.detail,
             "peak_delta_mib": record.peak_delta_mib, "duration_s": record.duration_s,
             "proven_peak_mib": arbiter.proven_peak(key)}
+
+
+def _unmeasured(source, clock_ns, key, ceiling_mib, why):
+    record = PeakMeter(source, clock_ns, key, ceiling_mib=ceiling_mib, max_s=MAX_PROBE_S, cancel=lambda: True,
+                       unload=lambda: True).finish()
+    return dataclasses.replace(record, verdict=Verdict.FAILED, detail=why)
 
 
 def _measure(slot, tap, key, job, cmd, repo, run_dir, log, ceiling_mib, max_s, processes, start, kill, clock_ns,
@@ -211,10 +220,11 @@ def _measure(slot, tap, key, job, cmd, repo, run_dir, log, ceiling_mib, max_s, p
     if left is None or left:
         failure = failure or f"the engine left a process behind: {', '.join(sorted(left or ['unknown']))}"
     if failure and record.verdict in (Verdict.PROVEN, Verdict.FAILED):
-        record = dataclasses.replace(record, verdict=Verdict.FAILED, detail=failure)
+        record = dataclasses.replace(record, verdict=Verdict.FAILED, detail=f"{failure}; {record.detail}")
     if OUT_OF_MEMORY.search(_text(log, *sorted(run_dir.glob("renders/*.vray.log")))) and \
             record.verdict is not Verdict.INVALID:
-        return dataclasses.replace(record, verdict=Verdict.OOM, detail="out of memory in the engine's log")
+        return dataclasses.replace(record, verdict=Verdict.OOM,
+                                   detail=f"out of memory in the engine's log; {record.detail}")
     if record.verdict is Verdict.PROVEN:
         try:
             wrong = _judge_run(key, job, run_dir, tap.busy_s)
