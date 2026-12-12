@@ -17,6 +17,8 @@ from agent_runtime.gpu_job import lease_span_id, run_local_job_gated
 from agent_runtime.routing import Candidate
 from agent_runtime.span import spans_for_trace, trace_summary
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 SHA = "a" * 40
 LOCAL = Candidate("ollama:llama3.1:8b@46e0c10c", "local", "LOCAL_PROVEN", "proof")
 DET = Candidate("sketchup-det", "deterministic", "DETERMINISTIC", "proof")

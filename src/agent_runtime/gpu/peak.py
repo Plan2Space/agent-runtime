@@ -32,6 +32,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import re
 import statistics
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -83,6 +84,41 @@ class ProbeKey:
 
     def id(self) -> str:
         return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class EngineKey:
+    """A SketchUp build or a V-Ray render: what drives its VRAM. No engine commit and no single fixture, so a merge
+    does not throw the proof away; the commit of a probe goes in its record (``run_id``) as information."""
+
+    kind: str                       # "build" or "render"
+    sketchup_version: str
+    vray_version: str               # "" for a build
+    scene_class: str                # e.g. "single-room": the size of scene the peak was measured with
+    resolution: str                 # "1600x900" for a render, "" for a build
+    gpu_uuid: str
+    driver: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("build", "render"):
+            raise ValueError("kind must be 'build' or 'render'")
+        if not all((self.sketchup_version, self.scene_class, self.gpu_uuid, self.driver)):
+            raise ValueError("sketchup_version, scene_class, gpu_uuid and driver are required")
+        if self.kind == "render" and not (self.vray_version and re.fullmatch(r"[1-9]\d*x[1-9]\d*", self.resolution)):
+            raise ValueError("a render key needs vray_version and a WxH resolution")
+        if self.kind == "build" and (self.vray_version or self.resolution):
+            raise ValueError("a build key has no vray_version or resolution")
+
+    @property
+    def model(self) -> str:         # the name the arbiter's messages and events use for any key
+        return f"engine:{self.kind}"
+
+    @property
+    def num_ctx(self) -> int:
+        return 0
+
+    def id(self) -> str:
+        return hashlib.sha256(json.dumps({"engine": asdict(self)}, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -175,6 +211,17 @@ class PeakMeter:
             self._abort(Verdict.FAILED, f"/api/ps does not show {self._key.model} with digest {self._key.digest[:12]} "
                                         f"and context {self._key.num_ctx}")
         return False
+
+    def confirm_running(self, running: bool) -> bool:
+        """The load check of an ``EngineKey``: the caller saw its own SketchUp process alive. A model key is confirmed
+        by ``/api/ps`` only (``confirm_loaded``). Not running aborts the probe as FAILED."""
+        if not isinstance(self._key, EngineKey):
+            raise ValueError("a model probe is confirmed by /api/ps (confirm_loaded)")
+        if running:
+            self._loaded = True
+        elif not self.aborted:
+            self._abort(Verdict.FAILED, "the engine process is not running")
+        return self._loaded
 
     def observe(self) -> bool:
         """Take one load sample. True = keep going; False = the probe is stopped (cancelled and unloaded)."""
@@ -289,7 +336,7 @@ class PeakMeter:
         if self._t0 is None:
             return Verdict.FAILED, "the load never started"
         if not self._loaded:
-            return Verdict.FAILED, "model load not confirmed by /api/ps"
+            return Verdict.FAILED, "load not confirmed (/api/ps for a model, the live process for the engine)"
         if not self._done:
             return Verdict.FAILED, "workload did not complete"
         if self._n < MIN_LOAD_SAMPLES:
@@ -311,4 +358,4 @@ class PeakMeter:
                                 f"largest step {self._step or 0:.0f} MiB, largest gap {self._max_gap / NS_PER_S:.1f} s")
 
 
-__all__ = ["MAX_PROBE_S", "MIN_LOAD_SAMPLES", "PeakMeter", "PeakRecord", "ProbeKey", "Verdict"]
+__all__ = ["EngineKey", "MAX_PROBE_S", "MIN_LOAD_SAMPLES", "PeakMeter", "PeakRecord", "ProbeKey", "Verdict"]

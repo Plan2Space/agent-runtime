@@ -42,3 +42,12 @@ def pytest_configure(config: pytest.Config) -> None:
             "uv pip install --python <venv>/python -e .[dev]  (ver CONTRIBUTING.md).",
             returncode=4,
         )
+
+
+@pytest.fixture
+def declared_peaks_count(monkeypatch):
+    """For tests of OTHER arbiter rules, which need a lease above the isolated cap without running three probes:
+    ``peak_proven=True`` stands in for a recorded proof. The admission rule itself is tested without this, in
+    test_gpu_proof_admission.py."""
+    from agent_runtime.gpu import GpuArbiter
+    monkeypatch.setattr(GpuArbiter, "_covered", staticmethod(lambda known, declared: known is not None or declared))

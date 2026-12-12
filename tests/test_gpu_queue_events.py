@@ -12,6 +12,8 @@ from agent_runtime.gpu.queue_spans import QueueSpanSink, chained
 from agent_runtime.gpu.telemetry import NS_PER_S
 from agent_runtime.span import spans_for_trace, trace_summary
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 
 class Clock:
     def __init__(self):

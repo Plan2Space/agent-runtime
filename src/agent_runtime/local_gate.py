@@ -394,9 +394,8 @@ GPU_WORKLOAD = "ollama:local-gate"
 GPU_WAIT_S = 60.0
 GPU_POLL_S = 5.0
 VRAM_MIB = {MODEL: 12000.0, FALLBACK_MODEL: 7000.0}     # declared need, NOT a measured peak
-PROVEN_PEAK: frozenset[str] = frozenset()               # models whose VRAM peak was measured; none yet, so the arbiter
-                                                        # refuses them (unproven peak above the isolated cap) and the
-                                                        # opinion stays SKIPPED_BUSY until a peak is proven (HIGH change)
+# No proof key is passed, so the arbiter refuses both models (unproven peak above the isolated cap) and the opinion stays
+# SKIPPED_BUSY. Admitting it takes a recorded proof (ProbeKey) for the model and this workload, never a list in code.
 
 
 def open_arbiter(db: str | Path | None) -> tuple[Any, str]:
@@ -450,7 +449,7 @@ def _review_once(rep: dict, diff: str, model: str, arbiter: Any, vram: float, ba
     """One lease, one model call. Loss of the lease DURING the call is only recorded: the arbiter will not grant the GPU
     to anyone while this live process holds an expired lease, and the model is unloaded right after."""
     from .gpu import gpu_slot
-    with gpu_slot(arbiter, GPU_OWNER, f"{GPU_WORKLOAD}:{model}", vram, peak_proven=model in PROVEN_PEAK,
+    with gpu_slot(arbiter, GPU_OWNER, f"{GPU_WORKLOAD}:{model}", vram,
                   heartbeat_s=arbiter.lease_seconds / 3) as slot:
         gpu: dict[str, Any] = {"token": slot.lease.token, "vram_mib": vram}
         if not slot.still_valid():          # fencing just before the irreversible step: loading the model
