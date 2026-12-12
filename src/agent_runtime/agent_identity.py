@@ -12,6 +12,7 @@ silence nor mapped to another agent. Codex was retired on 2026-12-11.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
 from .event_store import EventStore
@@ -46,16 +47,42 @@ class AgentIdentity:
     task_id: str
 
     def __post_init__(self) -> None:
-        if self.agent in RETIRED_AGENTS:
-            raise AgentRetired(self.agent)
-        if self.agent not in ACTIVE_AGENTS:
-            raise ValueError(f"unknown agent {self.agent!r}; expected one of {sorted(ACTIVE_AGENTS)}")
-        for k in ("session_id", "frente", "worktree", "task_id"):
+        _require_active(self.agent)
+        self._require_fields()
+
+    @classmethod
+    def from_recorded(cls, payload: Mapping[str, object]) -> AgentIdentity:
+        """Rebuild the identity a recorded fact carries, retired agents included.
+
+        For reading history only: a retired agent's identity built here is still refused by
+        ``register_session`` and ``claim_task``. An unknown agent name is rejected as always.
+        """
+        who = object.__new__(cls)
+        for k in _FIELDS:
+            object.__setattr__(who, k, payload[k])
+        if who.agent not in AGENTS:
+            raise ValueError(f"unknown agent {who.agent!r}; expected one of {sorted(AGENTS)}")
+        who._require_fields()
+        return who
+
+    def _require_fields(self) -> None:
+        for k in _FIELDS[1:]:
             if not getattr(self, k):
                 raise ValueError(f"{k} must be non-empty")
 
 
+_FIELDS = ("agent", "session_id", "frente", "worktree", "task_id")
+
+
+def _require_active(agent: str) -> None:
+    if agent in RETIRED_AGENTS:
+        raise AgentRetired(agent)
+    if agent not in ACTIVE_AGENTS:
+        raise ValueError(f"unknown agent {agent!r}; expected one of {sorted(ACTIVE_AGENTS)}")
+
+
 def register_session(store: EventStore, who: AgentIdentity) -> int:
+    _require_active(who.agent)
     eid, _ = store.publish("AGENT_SESSION_REGISTERED", f"agent:{who.agent}:{who.session_id}:registered",
                            who.task_id, asdict(who), aggregate_type="agent_task", producer=who.agent)
     return eid
@@ -72,6 +99,7 @@ def current_owner(store: EventStore, task_id: str) -> dict | None:
 
 
 def claim_task(store: EventStore, who: AgentIdentity) -> None:
+    _require_active(who.agent)
     owner = current_owner(store, who.task_id)
     if owner is not None:
         if (owner["agent"], owner["session_id"]) == (who.agent, who.session_id):

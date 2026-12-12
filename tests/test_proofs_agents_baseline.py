@@ -143,6 +143,29 @@ def test_old_codex_facts_still_read_back_unchanged(store):
     assert current_owner(store, "P2S-E-1") == claim
 
 
+def test_an_old_codex_payload_rebuilds_as_an_identity_for_reading(store):
+    payload = legacy_codex_fact(store, "AGENT_SESSION_REGISTERED")
+    who = AgentIdentity.from_recorded(payload)
+    assert who.agent == "codex" and who.session_id == "s2" and who.task_id == "P2S-E-1"
+
+
+@pytest.mark.parametrize("start", [register_session, claim_task])
+def test_a_rebuilt_codex_identity_still_cannot_start_anything(store, start):
+    who = AgentIdentity.from_recorded(legacy_codex_fact(store, "AGENT_SESSION_REGISTERED", task="P2S-E-2"))
+    before = len(store.events())
+    with pytest.raises(AgentRetired):
+        start(store, who)
+    assert len(store.events()) == before
+
+
+def test_rebuilding_rejects_an_unknown_agent_and_empty_fields():
+    base = {"agent": "codex", "session_id": "s", "frente": "E", "worktree": "/w", "task_id": "t"}
+    with pytest.raises(ValueError, match="unknown agent"):
+        AgentIdentity.from_recorded({**base, "agent": "gemini"})
+    with pytest.raises(ValueError, match="frente must be non-empty"):
+        AgentIdentity.from_recorded({**base, "frente": ""})
+
+
 def test_a_task_an_old_codex_session_owns_keeps_its_single_owner(store):
     legacy_codex_fact(store, "TASK_OWNERSHIP_CLAIMED")
     with pytest.raises(OwnershipConflict, match="codex:s2"):

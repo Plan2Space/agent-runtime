@@ -1,7 +1,7 @@
 """DETERMINISTIC_ONLY strategy and per-request external authorization (P2S-STUDIO-CHAT-FIRST-001 §5.1).
 
-No real model and no network: a ``Provider`` spy stands for every inference backend (Ollama, Claude, Codex). The
-deterministic tests prove it is never called.
+No real model and no network: a ``Provider`` spy stands for every inference backend (Ollama, Claude; Codex is
+retired, ADR 0005). The deterministic tests prove it is never called.
 """
 import json
 
