@@ -30,3 +30,11 @@ escopo operacional: nenhuma sessão nova, fora da seleção e do roteamento. O r
   fica como pendência se aparecer um caso real).
 - `token_baseline` continua dizendo "Codex desconhecido, nunca zero" para o período antes da aposentadoria.
 - Docs históricos (inventário S00-04, matriz de PRs, ADR 0001) não mudam: registram o que era verdade então.
+
+## Adendo (2026-12-12): ler identidade de um fato antigo
+
+O construtor de `AgentIdentity` recusa agente aposentado, então quem remontasse a identidade de um payload antigo
+do Codex recebia `AgentRetired` ao **ler**. `AgentIdentity.from_recorded(payload)` remonta a identidade de um fato
+gravado aceitando qualquer nome de `AGENTS` (aposentados incluídos) e rejeitando nome desconhecido ou campo vazio.
+É só para leitura: `register_session` e `claim_task` checam de novo o agente e recusam a identidade remontada de
+um aposentado com `AgentRetired`, sem gravar nada.
