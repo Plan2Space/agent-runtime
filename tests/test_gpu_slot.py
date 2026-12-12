@@ -198,3 +198,36 @@ def test_bad_heartbeat_interval_is_rejected(arb):
         with gpu_slot(arb[0], "me", "x", 1.0, heartbeat_s=0):
             pass
     assert os.getpid() > 0
+
+
+# ---- #122: CPU load must not decide these tests ------------------------------------------------------------------
+
+def _starve(obj, name, seconds):
+    """Load, made deterministic: the background thread that calls ``obj.name`` gets no CPU for ``seconds`` of real
+    time (each call blocks until the pause is over), as when the machine runs several gates at once."""
+    real, gate = getattr(obj, name), threading.Event()
+
+    def blocked(*args, **kwargs):
+        gate.wait()
+        return real(*args, **kwargs)
+
+    setattr(obj, name, blocked)
+    time.sleep(seconds)
+    gate.set()
+    setattr(obj, name, real)
+
+
+def test_a_starved_heartbeat_does_not_cost_the_lease_inside_the_slot(arb):
+    a, _ = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        _starve(a, "heartbeat", 0.9)                       # longer than the 0.6 s lease, in real time
+        assert slot.still_valid() and a.status()["lease"]["owner"] == "me"
+
+
+def test_a_starved_heartbeat_does_not_turn_overheating_advice_into_a_lost_lease(arb):
+    a, src = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        _starve(a, "heartbeat", 0.9)
+        src.temp = 83.0
+        advice = slot.advice()
+        assert advice.lease_valid and advice.request_stop and advice.request_reduce
