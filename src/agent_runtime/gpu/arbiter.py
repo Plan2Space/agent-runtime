@@ -389,6 +389,15 @@ class GpuArbiter:
             db.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
         if hold is None:
             return None
+        if hold["since_ns"] > now:
+            # Written in an earlier boot: its monotonic stamp is ahead of this boot's clock, so no reading could ever be
+            # "after the hold began". The hold stands, but its count starts again now (the full settle time), and a
+            # ``clear_hold`` naming the old stamp no longer matches it.
+            db.execute("UPDATE gpu_hold SET since_ns=?, recovered_since_ns=NULL, last_ok_ns=NULL WHERE gpu_uuid=?",
+                       (now, hold["gpu_uuid"]))
+            events.append(("GPU_HOLD_RESTAMPED", {"gpu": hold["gpu_uuid"], "owner": hold["owner"], "old_since_ns": hold["since_ns"],
+                                                  "since_ns": now}))
+            hold = db.execute("SELECT * FROM gpu_hold WHERE gpu_uuid=?", (hold["gpu_uuid"],)).fetchone()
         usable = (sample.uuid is not None and sample.quality is not Quality.INVALID and sample.vram_used_mib is not None
                   and sample.taken_ns >= hold["since_ns"] and sample.age_s(now) <= self._policy.config.stale_after_s)
         if not usable or sample.vram_used_mib > hold["baseline_mib"] + VRAM_RECOVERY_TOLERANCE_MIB:
