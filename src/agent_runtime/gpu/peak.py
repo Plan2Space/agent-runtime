@@ -44,6 +44,8 @@ MAX_GAP_S = 2.0                # samples every ~0.5 s; four missed in a row = te
 BASE_SAMPLES = 5
 BASE_SPREAD_MIB = 256.0
 MIN_LOAD_SAMPLES = 10
+MIN_PEAK_OF_LOAD = 0.75          # of the loaded size /api/ps reports; a run on the CPU shows a few MiB
+MIN_ENGINE_PEAK_MIB = 512.0      # SketchUp/V-Ray doing GPU work takes far more than this
 RECOVERY_TOLERANCE_MIB = 512.0  # same tolerance as the arbiter's hold (VRAM_RECOVERY_TOLERANCE_MIB)
 NO_INCREASE_C = 78.0           # GPU-R04: at 78 C no load may grow; a probe only grows, so it stops
 
@@ -139,6 +141,14 @@ class PeakRecord:
     load_confirmed: bool
     workload_completed: bool
     vram_recovered: bool
+    load_mib: float | None = None   # a model's loaded size as /api/ps reports it (not stored: checked before recording)
+
+
+def peak_floor_mib(key, load_mib: float | None) -> float | None:
+    """The smallest VRAM delta a real GPU run of ``key`` can show; None when it cannot be judged (no model size)."""
+    if isinstance(key, EngineKey):
+        return MIN_ENGINE_PEAK_MIB
+    return None if load_mib is None else MIN_PEAK_OF_LOAD * load_mib
 
 
 class PeakMeter:
@@ -164,6 +174,7 @@ class PeakMeter:
         self._temp: float | None = None
         self._n = 0
         self._loaded = self._done = self._stopped = False
+        self._load_mib: float | None = None
         self._verdict: Verdict | None = None
         self._detail: str | None = None
 
@@ -206,6 +217,8 @@ class PeakMeter:
             if (m.get("name") == self._key.model and m.get("digest") == self._key.digest
                     and int(m.get("context_length") or 0) == self._key.num_ctx):
                 self._loaded = True
+                size = m.get("size")
+                self._load_mib = size / 2**20 if isinstance(size, int) and size > 0 else None
                 return True
         if not self.aborted:
             self._abort(Verdict.FAILED, f"/api/ps does not show {self._key.model} with digest {self._key.digest[:12]} "
@@ -330,7 +343,8 @@ class PeakMeter:
                           baseline_post_mib=post, peak_mib=self._peak, peak_delta_mib=delta, ceiling_mib=self._ceiling,
                           duration_s=((self._t_end or self._now()) - start) / NS_PER_S, samples=self._n,
                           max_gap_s=self._max_gap / NS_PER_S, max_step_mib=self._step, max_temp_c=self._temp,
-                          load_confirmed=self._loaded, workload_completed=self._done, vram_recovered=recovered)
+                          load_confirmed=self._loaded, workload_completed=self._done, vram_recovered=recovered,
+                          load_mib=self._load_mib)
 
     def _judge(self, post, recovered, delta) -> tuple[Verdict, str]:
         if self._t0 is None:
@@ -354,6 +368,12 @@ class PeakMeter:
                                      f"(tolerance {RECOVERY_TOLERANCE_MIB:.0f}, GPU-R07)")
         if delta is None or delta <= 0:
             return Verdict.FAILED, f"non-positive delta ({delta}): nothing was loaded"
+        floor = peak_floor_mib(self._key, self._load_mib)
+        if floor is None:
+            return Verdict.INVALID, "/api/ps did not report the model's size: the peak cannot be judged"
+        if delta < floor:
+            return Verdict.INVALID, (f"implausible peak: {delta:.0f} MiB, at least {floor:.0f} expected for what was "
+                                     "loaded (it did not run on the GPU, or the measurement missed it)")
         return Verdict.PROVEN, (f"peak {self._peak:.0f} MiB - lowest baseline = {delta:.0f} MiB over {self._n} samples; "
                                 f"largest step {self._step or 0:.0f} MiB, largest gap {self._max_gap / NS_PER_S:.1f} s")
 
