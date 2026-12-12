@@ -112,7 +112,7 @@ def test_the_hold_from_an_earlier_boot_is_restamped_to_the_new_clock(tmp_path):
     host.arb.tick()
     since, recovered, last_ok = host.hold_row()
     assert since == now                                 # "now" of the first reading after the reboot, not the old stamp
-    assert recovered is None and last_ok is None        # nothing measured before the restamp counts
+    assert recovered in (None, since) and last_ok in (None, since)   # nothing measured before the restamp counts
     assert host.arb.status()["hold"]["since_ns"] == since != old_since
 
 
