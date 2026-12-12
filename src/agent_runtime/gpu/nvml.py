@@ -26,13 +26,15 @@ from .telemetry import GpuSample, Quality, grade, invalid_sample
 NVML_SUCCESS = 0
 NVML_ERROR_UNINITIALIZED = 1
 NVML_ERROR_NOT_SUPPORTED = 3
+NVML_ERROR_NOT_FOUND = 6
+NVML_ERROR_INSUFFICIENT_SIZE = 7
 
 # The ONLY NVML entry points this module may call. ``_call`` refuses anything else, so a write-type function
 # (``nvmlDeviceSet*``, ``Reset*``, ...) cannot be reached even by mistake; a test also scans this file's AST.
 ALLOWED_FUNCTIONS = frozenset({
     "nvmlInit_v2", "nvmlDeviceGetCount_v2", "nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetUUID", "nvmlDeviceGetName",
     "nvmlDeviceGetTemperature", "nvmlDeviceGetMemoryInfo", "nvmlDeviceGetUtilizationRates", "nvmlDeviceGetPowerUsage",
-    "nvmlDeviceGetPowerManagementLimit", "nvmlDeviceGetFanSpeed",
+    "nvmlDeviceGetPowerManagementLimit", "nvmlDeviceGetFanSpeed", "nvmlDeviceGetProcessUtilization",
 })
 NVML_TEMPERATURE_GPU = 0
 _MIB = 1024 * 1024
@@ -61,6 +63,11 @@ class _Utilization(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
 
+class _ProcessUtilization(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("timeStamp", ctypes.c_ulonglong), ("smUtil", ctypes.c_uint),
+                ("memUtil", ctypes.c_uint), ("encUtil", ctypes.c_uint), ("decUtil", ctypes.c_uint)]
+
+
 class Backend(Protocol):
     """What ``NvmlSource`` needs. ``NvmlLibrary`` implements it with ctypes; tests implement it with fakes."""
 
@@ -75,6 +82,7 @@ class Backend(Protocol):
     def power_w(self, handle: object) -> float: ...
     def power_limit_w(self, handle: object) -> float: ...
     def fan_pct(self, handle: object) -> float: ...
+    def process_utilization(self, handle: object, since_us: int) -> list[tuple[int, int, int]]: ...
 
 
 def _library_path() -> str:
@@ -171,6 +179,26 @@ class NvmlLibrary:
         return float(p.value)
 
 
+    def process_utilization(self, handle: object, since_us: int) -> list[tuple[int, int, int]]:
+        """(pid, SM utilisation %, timestamp us) of the samples newer than ``since_us``; [] when there are none."""
+        count = ctypes.c_uint(0)
+        buf = None
+        for _ in range(3):                   # the number of processes can grow between the two calls
+            try:
+                self._call("nvmlDeviceGetProcessUtilization", handle, buf, ctypes.byref(count),
+                           ctypes.c_ulonglong(since_us))
+            except NvmlError as exc:
+                if exc.code == NVML_ERROR_NOT_FOUND:
+                    return []
+                if exc.code != NVML_ERROR_INSUFFICIENT_SIZE:
+                    raise
+                count = ctypes.c_uint(count.value + 8)
+                buf = (_ProcessUtilization * count.value)()
+                continue
+            return [] if buf is None else [(s.pid, s.smUtil, s.timeStamp) for s in buf[:count.value]]
+        raise NvmlError("nvmlDeviceGetProcessUtilization", NVML_ERROR_INSUFFICIENT_SIZE)
+
+
 class NvmlSource:
     """Reads one GPU, chosen by UUID. Keeps the NVML session open between reads."""
 
@@ -203,6 +231,17 @@ class NvmlSource:
             return invalid_sample(now_ns, self.source_name, f"NVML error: {exc}")
         except Exception as exc:  # a source must never take the caller down
             return invalid_sample(now_ns, self.source_name, f"unexpected error reading NVML: {type(exc).__name__}: {exc}")
+
+    def process_utilization(self, since_us: int) -> list[tuple[int, int, int]]:
+        """Per process utilisation of the GPU ``read`` picks. Unlike ``read`` it raises when it cannot tell."""
+        be = self._get_backend()
+        if be is None:
+            raise NvmlUnavailable(f"NVML unavailable: {self._load_error}")
+        be.init()
+        handle, error = self._pick(be)
+        if handle is None:
+            raise NvmlUnavailable(error or "no GPU")
+        return be.process_utilization(handle, since_us)
 
     def _pick(self, be: Backend) -> tuple[object | None, str | None]:
         count = be.device_count()
