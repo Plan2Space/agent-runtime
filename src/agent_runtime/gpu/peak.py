@@ -98,6 +98,8 @@ class EngineKey:
     vray_version: str               # "" for a build
     scene_class: str                # e.g. "single-room": the size of scene the peak was measured with
     resolution: str                 # "1600x900" for a render, "" for a build
+    render_device: str              # what V-Ray renders on: "cpu", "gpu_cuda" or "gpu_rtx"; "" for a build
+    preset: str                     # the render's quality preset, e.g. "noise0.02"; "" for a build
     gpu_uuid: str
     driver: str
 
@@ -108,8 +110,10 @@ class EngineKey:
             raise ValueError("sketchup_version, scene_class, gpu_uuid and driver are required")
         if self.kind == "render" and not (self.vray_version and re.fullmatch(r"[1-9]\d*x[1-9]\d*", self.resolution)):
             raise ValueError("a render key needs vray_version and a WxH resolution")
-        if self.kind == "build" and (self.vray_version or self.resolution):
-            raise ValueError("a build key has no vray_version or resolution")
+        if self.kind == "render" and not (self.render_device in ("cpu", "gpu_cuda", "gpu_rtx") and self.preset):
+            raise ValueError("a render key needs render_device (cpu, gpu_cuda or gpu_rtx) and a preset")
+        if self.kind == "build" and (self.vray_version or self.resolution or self.render_device or self.preset):
+            raise ValueError("a build key has no vray_version, resolution, render_device or preset")
 
     @property
     def model(self) -> str:         # the name the arbiter's messages and events use for any key
@@ -142,6 +146,7 @@ class PeakRecord:
     workload_completed: bool
     vram_recovered: bool
     load_mib: float | None = None   # a model's loaded size as /api/ps reports it (not stored: checked before recording)
+    fully_on_gpu: bool = False      # /api/ps size_vram == size (not stored: checked before recording; models only)
 
 
 def peak_floor_mib(key, load_mib: float | None) -> float | None:
@@ -175,6 +180,7 @@ class PeakMeter:
         self._n = 0
         self._loaded = self._done = self._stopped = False
         self._load_mib: float | None = None
+        self._size_vram: tuple = (None, None)
         self._verdict: Verdict | None = None
         self._detail: str | None = None
 
@@ -219,6 +225,7 @@ class PeakMeter:
                 self._loaded = True
                 size = m.get("size")
                 self._load_mib = size / 2**20 if isinstance(size, int) and size > 0 else None
+                self._size_vram = (m.get("size_vram"), size)
                 return True
         if not self.aborted:
             self._abort(Verdict.FAILED, f"/api/ps does not show {self._key.model} with digest {self._key.digest[:12]} "
@@ -344,7 +351,11 @@ class PeakMeter:
                           duration_s=((self._t_end or self._now()) - start) / NS_PER_S, samples=self._n,
                           max_gap_s=self._max_gap / NS_PER_S, max_step_mib=self._step, max_temp_c=self._temp,
                           load_confirmed=self._loaded, workload_completed=self._done, vram_recovered=recovered,
-                          load_mib=self._load_mib)
+                          load_mib=self._load_mib, fully_on_gpu=self._fully_on_gpu())
+
+    def _fully_on_gpu(self) -> bool:
+        vram, size = self._size_vram
+        return isinstance(size, int) and size > 0 and vram == size
 
     def _judge(self, post, recovered, delta) -> tuple[Verdict, str]:
         if self._t0 is None:
@@ -368,6 +379,9 @@ class PeakMeter:
                                      f"(tolerance {RECOVERY_TOLERANCE_MIB:.0f}, GPU-R07)")
         if delta is None or delta <= 0:
             return Verdict.FAILED, f"non-positive delta ({delta}): nothing was loaded"
+        if isinstance(self._key, ProbeKey) and not self._fully_on_gpu():
+            vram, size = self._size_vram
+            return Verdict.INVALID, f"the model was not fully on the GPU: size_vram {vram} of size {size}"
         floor = peak_floor_mib(self._key, self._load_mib)
         if floor is None:
             return Verdict.INVALID, "/api/ps did not report the model's size: the peak cannot be judged"
