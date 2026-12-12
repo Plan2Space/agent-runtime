@@ -11,6 +11,8 @@ from agent_runtime.gpu.fake import FAKE_UUID, make_sample
 from agent_runtime.gpu.policy import REASON_TELEMETRY, REASON_THERMAL
 from agent_runtime.gpu.telemetry import NS_PER_S, invalid_sample
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 
 class Clock:
     def __init__(self, start=1_000):
@@ -418,7 +420,7 @@ def _race_child(db_path, index, start, out, done):
     try:
         arb = GpuArbiter(db_path, StaticSource(), monitor_required=False)
         start.wait(30)
-        r = arb.request(f"p{index}", f"m{index}", 1000.0, os.getpid(), peak_proven=True)
+        r = arb.request(f"p{index}", f"m{index}", 1000.0, os.getpid(), isolated_benchmark=True)
         out.put(("granted" if r.granted else "refused", index))
     except BaseException as exc:                       # a crash is a failed race, not a pass
         out.put((f"error:{type(exc).__name__}:{exc}", index))

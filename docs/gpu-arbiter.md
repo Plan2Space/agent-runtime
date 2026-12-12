@@ -93,7 +93,11 @@ Verificação por mutação (`E:\Claude\data\runs\p2s-gpu-safety\mutate.py`, tel
 - O pid reutilizado por outro programa mantém o lease vivo; a hora de criação do processo não é guardada ainda.
 - Dois arquivos de árbitro para a mesma GPU desfazem o "um só": o caminho precisa ser fixo (M3).
 - Chamadas diretas ao Ollama ou V-Ray fora do runtime só são notadas pela carga externa e pela VRAM.
-- Pico de VRAM por modelo não medido: sem `peak_proven`, só como benchmark isolado.
+- Acima do teto isolado, uma lease só é admitida por **prova gravada**: `request(..., proof=chave)` com `proven_peak()` da
+  chave nesta GPU (3 sondas PROVEN, 30 dias, revogada por OOM ou INVALID posterior), pedindo pelo menos esse pico.
+  `peak_proven` é aceito e **ignorado**. Sem prova, só benchmark isolado até o teto.
+- Chaves: `ProbeKey` (modelo) e `EngineKey` (build SketchUp ou render V-Ray: versões, classe de cena, resolução, GPU e
+  driver; sem commit do motor nem fixture). O árbitro não confere se o chamador vai rodar o que a chave descreve.
 - Eventos saem por callback; ligar ao EventStore é uma mudança aditiva de contrato (M3).
 - Windows nativo; WSL2 não validado.
 

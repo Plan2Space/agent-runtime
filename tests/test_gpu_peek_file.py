@@ -19,6 +19,8 @@ from agent_runtime.gpu.arbiter import GpuArbiter, Profile, peek_file
 from agent_runtime.gpu.fake import FAKE_UUID, make_sample
 from agent_runtime.gpu.telemetry import NS_PER_S
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"  # present in the repository; absent when the suite runs against an installed wheel
 
@@ -175,6 +177,7 @@ _READER = """
 import json, sys
 before = set(sys.modules)
 from agent_runtime.gpu.arbiter import peek_file
+
 snap = peek_file(sys.argv[1])
 added = set(sys.modules) - before
 print(json.dumps({"snap": snap,

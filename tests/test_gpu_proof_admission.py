@@ -1,0 +1,209 @@
+"""Above the isolated cap a lease is admitted only by a RECORDED proof (GPU-R06/R17). A declaration does nothing.
+
+This module runs the arbiter as it is: it never uses the ``declared_peaks_count`` stand-in."""
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from agent_runtime.gpu import GpuArbiter, gpu_slot
+from agent_runtime.gpu.fake import FAKE_UUID, make_sample
+from agent_runtime.gpu.peak import EngineKey, PeakMeter, ProbeKey, Verdict
+from agent_runtime.gpu.telemetry import NS_PER_S
+
+OTHER_GPU = "GPU-11111111-1111-1111-1111-111111111111"
+CAP = 4096.0
+
+
+class Clock:
+    ns = 100 * NS_PER_S
+
+    def __call__(self):
+        return self.ns
+
+
+class Source:
+    used, uuid = 2300.0, FAKE_UUID
+
+    def read(self, now_ns):
+        s = make_sample(now_ns, 45.0, uuid=self.uuid, used_mib=self.used)
+        return s.__class__(**{**s.__dict__, "util_gpu_pct": 3.0})
+
+
+def model_key(**kw) -> ProbeKey:
+    args = {"model": "llama3.1:8b", "digest": "4" * 64, "num_ctx": 8192, "workload_sha256": "c" * 64,
+            "driver": "610.88", "ollama_version": "0.40.22", "flash_attn": True, "kv_cache_type": "f16",
+            "num_parallel": 1, "num_batch": 1024}
+    args.update(kw)
+    return ProbeKey(**args)
+
+
+def render_key(**kw) -> EngineKey:
+    args = {"kind": "render", "sketchup_version": "26.0.429", "vray_version": "7.0", "scene_class": "single-room",
+            "resolution": "1600x900", "gpu_uuid": FAKE_UUID, "driver": "610.88"}
+    args.update(kw)
+    return EngineKey(**args)
+
+
+@pytest.fixture
+def world(tmp_path):
+    clock, src, events = Clock(), Source(), []
+    arb = GpuArbiter(tmp_path / "g.sqlite", src, clock_ns=clock, wall_ns=clock, lease_s=30, hold_settle_s=0.0,
+                     monitor_required=False, boot=lambda: None, alive=lambda pid: True,
+                     on_event=lambda n, d: events.append((n, d)))
+    return arb, src, clock, events
+
+
+def prove(world, key, peaks=(7900.0, 8000.0, 7800.0)):
+    """Real probes of ``key`` through the arbiter and the meter: ``peaks`` are MiB over a 2300 MiB baseline."""
+    arb, src, clock, _ = world
+    n = len(arb.probe_approvals(key)) + 1
+    arb.approve_probe(key, approval_ref="APROVADO HIGH " + f"{n:x}".rjust(40, "0"), approved_by="t",
+                      max_attempts=10, cooldown_s=0)
+    for delta in peaks:
+        clock.ns += 10 * NS_PER_S
+        adm = arb.request("probe", "peak", 10000.0, 111, peak_probe=key)
+        assert adm.granted, adm.detail
+        meter = PeakMeter(src, clock, key, ceiling_mib=10000.0, max_s=300.0, cancel=lambda: True, unload=lambda: True)
+        for _ in range(5):
+            assert meter.observe_base()
+            clock.ns += NS_PER_S // 2
+        meter.start_load()
+        if isinstance(key, EngineKey):
+            assert meter.confirm_running(True)
+        else:
+            assert meter.confirm_loaded([{"name": key.model, "digest": key.digest, "context_length": key.num_ctx}])
+        src.used = 2300.0 + delta
+        for _ in range(12):
+            clock.ns += NS_PER_S // 2
+            assert meter.observe()
+        meter.workload_done()
+        meter.stop()
+        src.used = 2300.0
+        for _ in range(5):
+            clock.ns += NS_PER_S // 2
+            meter.observe_post()
+        record = meter.finish()
+        assert record.verdict is Verdict.PROVEN, record.detail
+        arb.record_peak(adm.lease, record)
+        arb.release(adm.lease)
+    clock.ns += 10 * NS_PER_S
+
+
+def ask(arb, mib, **kw):
+    adm = arb.request("job", "work", mib, 222, **kw)
+    if adm.granted:
+        arb.release(adm.lease)
+    return adm
+
+
+# ----------------------------------------------------------------------------------------------- declaration
+@pytest.mark.parametrize("mib", [7000.0, 3000.0])
+def test_a_declared_peak_without_a_probe_is_refused(world, mib):
+    adm = ask(world[0], mib, peak_proven=True)
+    assert not adm.granted and "not proven" in adm.detail and "peak_proven has no effect" in adm.detail
+
+
+def test_the_isolated_benchmark_cap_is_unchanged(world):
+    assert ask(world[0], CAP, isolated_benchmark=True).granted
+    assert not ask(world[0], CAP + 1, isolated_benchmark=True, peak_proven=True).granted
+
+
+# ----------------------------------------------------------------------------------------------------- proof
+def test_three_proven_probes_admit_above_the_cap(world):
+    arb, _, _, events = world
+    prove(world, model_key())
+    events.clear()
+    adm = ask(arb, 8100.0, proof=model_key())
+    assert adm.granted, adm.detail
+    assert [d["isolated_benchmark"] for n, d in events if n == "GPU_LEASE_GRANTED"] == [False]
+
+
+def test_two_probes_are_not_a_proof(world):
+    prove(world, model_key(), peaks=(7900.0, 8000.0))
+    adm = ask(world[0], 8100.0, proof=model_key())
+    assert not adm.granted and "not proven" in adm.detail
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_a_lease_smaller_than_the_proven_peak_is_refused(world, isolated):
+    prove(world, model_key())
+    adm = ask(world[0], 4000.0, proof=model_key(), isolated_benchmark=isolated)
+    assert not adm.granted and "proven peak" in adm.detail and "8000" in adm.detail
+
+
+@pytest.mark.parametrize("change", [{"model": "qwen3:14b"}, {"num_ctx": 16384}, {"ollama_version": "0.40.23"},
+                                    {"driver": "611.00"}, {"digest": "5" * 64}, {"num_batch": 512}])
+def test_a_key_that_diverges_from_the_probed_one_is_refused(world, change):
+    prove(world, model_key())
+    assert not ask(world[0], 8100.0, proof=model_key(**change)).granted
+
+
+def test_a_proof_of_another_gpu_does_not_count(world):
+    prove(world, model_key())
+    world[1].uuid = OTHER_GPU
+    assert not ask(world[0], 8100.0, proof=model_key()).granted
+
+
+def test_an_expired_proof_is_refused(world):
+    prove(world, model_key())
+    world[2].ns += 31 * 86400 * NS_PER_S
+    assert not ask(world[0], 8100.0, proof=model_key()).granted
+
+
+def test_a_proof_and_a_probe_exclude_each_other(world):
+    with pytest.raises(ValueError):
+        world[0].request("a", "x", 1000.0, 1, proof=model_key(), peak_probe=model_key())
+
+
+def test_gpu_slot_takes_the_proof(world):
+    prove(world, model_key())
+    with gpu_slot(world[0], "job", "work", 8100.0, proof=model_key(), heartbeat_s=10.0) as slot:
+        assert slot.lease.vram_mib == 8100.0
+
+
+# ------------------------------------------------------------------------------------------------ engine key
+def test_an_engine_key_is_proven_and_admits_a_render(world):
+    prove(world, render_key(), peaks=(7000.0, 7500.0, 7200.0))
+    assert ask(world[0], 7600.0, proof=render_key()).granted
+    assert not ask(world[0], 7400.0, proof=render_key()).granted          # below the largest proven
+
+
+@pytest.mark.parametrize("change", [{"kind": "build", "vray_version": "", "resolution": ""},
+                                    {"sketchup_version": "26.1"}, {"vray_version": "7.1"},
+                                    {"scene_class": "apartment"}, {"resolution": "3840x2160"}, {"driver": "611.00"}])
+def test_a_different_engine_setup_is_not_covered(world, change):
+    prove(world, render_key())
+    assert not ask(world[0], 8100.0, proof=render_key(**change)).granted
+
+
+def test_an_engine_key_of_another_gpu_is_refused_even_as_a_probe(world):
+    key = render_key(gpu_uuid=OTHER_GPU)
+    world[0].approve_probe(key, approval_ref="APROVADO HIGH " + "a" * 40, approved_by="t")
+    adm = world[0].request("probe", "peak", 9000.0, 111, peak_probe=key)
+    assert not adm.granted and "another GPU" in adm.detail
+
+
+def test_the_engine_key_names_no_commit_and_never_collides_with_a_model_key(world):
+    fields = {f.name for f in dataclasses.fields(EngineKey)}
+    assert fields == {"kind", "sketchup_version", "vray_version", "scene_class", "resolution", "gpu_uuid", "driver"}
+    assert render_key().id() != model_key().id() and len(render_key().id()) == 64
+
+
+@pytest.mark.parametrize("bad", [{"kind": "other"}, {"sketchup_version": ""}, {"scene_class": ""}, {"gpu_uuid": ""},
+                                 {"driver": ""}, {"vray_version": ""}, {"resolution": "big"},
+                                 {"kind": "build"}])
+def test_an_incomplete_engine_key_is_rejected(bad):
+    with pytest.raises(ValueError):
+        render_key(**bad)
+
+
+def test_the_meter_confirms_each_key_only_its_own_way(world):
+    _, src, clock, _ = world
+    meter = PeakMeter(src, clock, model_key(), ceiling_mib=9000.0, max_s=60.0, cancel=lambda: True, unload=lambda: True)
+    with pytest.raises(ValueError):
+        meter.confirm_running(True)                                       # a model is confirmed by /api/ps only
+    engine = PeakMeter(src, clock, render_key(), ceiling_mib=9000.0, max_s=60.0, cancel=lambda: True,
+                       unload=lambda: True)
+    assert not engine.confirm_running(False) and engine.aborted
