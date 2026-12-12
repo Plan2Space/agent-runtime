@@ -1,5 +1,6 @@
 """Local CI gate: the deterministic result decides; the local model only adds an opinion."""
 import json
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -90,8 +91,61 @@ def test_unknown_repo_is_refused(tmp_path):
 def test_every_recipe_has_unique_steps_and_private_ones_scan_secrets(repo, tmp_path):
     names = [s.name for s in lg.recipe(repo, lg.Ctx(tmp_path, tmp_path, "origin/main"))]
     assert names and len(names) == len(set(names))
-    if repo in ("engineering-specs", "sketchup-mcp-next", "evidence"):
+    if repo in ("engineering-specs", "sketchup-mcp-next", "evidence", "agent-bar-next"):
         assert "gitleaks" in names
+
+
+# ---- agent-bar-next: Node (Electron app) and the Python bridge
+def next_steps(tmp_path, *tree):
+    c = lg.Ctx(tmp_path, tmp_path, "origin/main", tree=frozenset(tree))
+    return {s.name: s for s in lg.recipe("agent-bar-next", c)}
+
+
+def test_agent_bar_next_runs_the_bridge_before_the_node_tests(tmp_path):
+    steps = next_steps(tmp_path, "bridge/pyproject.toml", "src/adapters/a.js", "package-lock.json")
+    assert list(steps) == ["uv lock --check (bridge)", "uv sync (bridge)", "ruff (bridge)", "pytest (bridge)", "npm ci",
+                           "node --test", "gitleaks"]
+    assert steps["pytest (bridge)"].count == "pytest" and steps["node --test"].count == "node"
+    # the Node tests that spawn the bridge find the interpreter the gate built
+    assert Path(steps["node --test"].env["P2S_ABN_PYTHON"]).parts[-3] == "venv-bridge"
+
+
+def test_agent_bar_next_without_code_only_scans_secrets(tmp_path):
+    assert list(next_steps(tmp_path, "README.md", "CLAUDE.md", "docs/adr/0001.md")) == ["gitleaks"]
+
+
+@pytest.mark.parametrize("tree", [("src/main/main.js",), ("package.json",), ("tests/unit/a.test.js",)])
+def test_agent_bar_next_with_any_javascript_must_run_node_tests(tmp_path, tree):
+    steps = next_steps(tmp_path, *tree)
+    assert "node --test" in steps and "npm ci" not in steps
+
+
+@pytest.mark.parametrize("body,result,passed", [
+    ("t('ok', () => {})", "PASS", 1), ("t('no', () => { throw new Error('x') })", "FAIL", 0), (None, "FAIL", 0)])
+def test_the_node_step_passes_only_when_tests_really_ran(tmp_path, body, result, passed):
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    wt = tmp_path / "wt"
+    (wt / "src" / "adapters").mkdir(parents=True)
+    (wt / "src" / "adapters" / "a.js").write_text("module.exports = 1\n")
+    if body:
+        (wt / "src" / "adapters" / "a.test.js").write_text(f"const t = require('node:test')\n{body}\n")
+    s = next_steps(tmp_path, "src/adapters/a.js")["node --test"]
+    r = lg.run_step(s, wt, lg.gate_env(tmp_path), tmp_path / "logs")
+    assert r["result"] == result and r["counts"].get("passed", 0) == passed
+
+
+def test_recipes_see_the_files_of_the_base_and_of_the_head(ws, monkeypatch):
+    root, pr = ws
+    origin = root / "origin"
+    git(origin, "checkout", "-q", "feat")
+    git(origin, "mv", "ok.py", "renamed.py")
+    git(origin, "commit", "-qm", "rename")
+    seen: list[frozenset] = []
+    monkeypatch.setitem(lg.RECIPES, "toy", lambda c: seen.append(c.tree) or [
+        lg.Step("t", [sys.executable, "-c", "print(1)"])])
+    lg.run_gate({**pr, "sha": git(origin, "rev-parse", "feat")}, root)
+    assert {"ok.py", "renamed.py"} <= seen[0]       # deleting a file in the PR cannot drop the step that covers it
 
 
 # ---- local model

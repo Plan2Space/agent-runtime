@@ -39,7 +39,7 @@ SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.I)
 class Step:
     name: str
     cmd: list[str]
-    count: str | None = None        # pytest | unittest | files | specs | commits: the step must report at least one
+    count: str | None = None        # pytest | unittest | files | specs | commits | node: the step must report at least one
     timeout_s: float = 1800
     env: dict[str, str] = field(default_factory=dict)
     trusted_paths: tuple[str, ...] = ()     # taken from the base branch right before the step
@@ -53,6 +53,7 @@ class Ctx:
     base_ref: str
     root: Path | None = None
     touches_human: bool = False
+    tree: frozenset[str] = frozenset()      # files of the base AND of the head: a PR cannot drop a step by deleting
 
 
 def _bash() -> str:
@@ -151,15 +152,39 @@ def _runtime(c: Ctx) -> list[Step]:
     return [replace(s, env={**s.env, "PYTHONUTF8": "0"}) for s in out]
 
 
+def _agent_bar_next(c: Ctx) -> list[Step]:
+    # Electron app (Node) plus the headless Python bridge in bridge/. The gate calls `node --test` itself, so a PR cannot
+    # redefine what runs through package.json scripts. The bridge goes first: Node tests spawn it.
+    out: list[Step] = []
+    venv = c.tmp / "venv-bridge"
+    py = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    if any(f.startswith("bridge/") and (f.endswith(".py") or f == "bridge/pyproject.toml") for f in c.tree):
+        env = {"UV_PROJECT_ENVIRONMENT": str(venv), "UV_PYTHON": "3.12"}
+        uv = ["--directory", "bridge"]
+        out += [Step("uv lock --check (bridge)", ["uv", "lock", "--check", *uv], env=env),
+                Step("uv sync (bridge)", ["uv", "sync", "--locked", "--extra", "dev", *uv], env=env),
+                Step("ruff (bridge)", ["uv", "run", *uv, "ruff", "check", "--no-cache", "."], env=env),
+                Step("pytest (bridge)", ["uv", "run", *uv, "pytest", "-q", "-p", "no:cacheprovider", "--basetemp",
+                                         str(c.tmp / "ptb")], "pytest", 3600, env)]
+    if "package-lock.json" in c.tree:
+        out.append(Step("npm ci", ["npm", "ci", "--no-audit", "--no-fund"]))
+    if "package.json" in c.tree or any(f.endswith(".js") and f.startswith(("src/", "tests/")) for f in c.tree):
+        tests = [f"{d}/**/*.test.js" for d in ("src", "tests/unit", "tests/integration")]
+        out.append(Step("node --test", ["node", "--test", "--test-reporter=tap", *tests], "node",
+                        env={"P2S_ABN_PYTHON": py}))
+    return [*out, _gitleaks(c)]
+
+
 RECIPES: dict[str, Callable[[Ctx], list[Step]]] = {
     "engineering-specs": _specs, "sketchup-mcp-next": _engine, "evidence": _evidence, "agent-bar": _agent_bar,
-    "agent-runtime": _runtime}
+    "agent-runtime": _runtime, "agent-bar-next": _agent_bar_next}
 
 _LINUX = "ci.yml ran on ubuntu-latest; here it runs on Windows"
 NOT_COVERED = {
     "engineering-specs": [_LINUX], "evidence": [_LINUX],
     "sketchup-mcp-next": [_LINUX, "mutation.yml (weekly job) and tests marked `sketchup` (the CI skipped them too)"],
-    "agent-runtime": ["ubuntu half of the OS matrix"], "agent-bar": []}
+    "agent-runtime": ["ubuntu half of the OS matrix"], "agent-bar": [],
+    "agent-bar-next": ["tests/e2e (needs a desktop session)", "a tree without code runs only the secret scan"]}
 
 
 def recipe(name: str, c: Ctx) -> list[Step]:
@@ -180,6 +205,9 @@ def counts(kind: str | None, out: str) -> dict[str, int]:
     if kind == "pytest":
         return {k: int(n) for n, k in re.findall(r"(\d+) (passed|failed|skipped|xfailed|xpassed|deselected)\b", out)} | {
             "errors": int(m[1]) for m in re.finditer(r"(\d+) errors?\b", out)}
+    if kind == "node":      # TAP summary lines of `node --test`
+        names = {"pass": "passed", "fail": "failed", "skipped": "skipped", "todo": "todo", "cancelled": "cancelled"}
+        return {names[k]: int(n) for k, n in re.findall(r"^# (pass|fail|skipped|todo|cancelled) (\d+)\r?$", out, re.M)}
     pattern = {"unittest": r"^Ran (\d+) tests?", "files": r"^checked (\d+) file", "commits": r"(\d+) commits scanned",
                "specs": r"OK \((\d+) SPECs"}
     m = re.search(pattern[kind], out, re.M) if kind else None
@@ -258,7 +286,8 @@ def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
     out.mkdir(parents=True)
     tmp.mkdir(parents=True)
     env = gate_env(tmp)
-    env["UV_CACHE_DIR"] = str(home / "uv-cache")
+    env.update(UV_CACHE_DIR=str(home / "uv-cache"), npm_config_cache=str(home / "npm-cache"),
+               electron_config_cache=str(home / "electron-cache"))
     base_ref = f"origin/{pr['base']}"
     t0 = time.monotonic()
     problems: list[str] = []
@@ -270,6 +299,8 @@ def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
         behind = int(_git(wt, "rev-list", "--count", f"HEAD..{base_ref}", env=env))
         diff = _git(wt, "diff", f"{base_ref}...HEAD", env=env)
         files = _git(wt, "diff", "--name-only", "--no-renames", f"{base_ref}...HEAD", env=env).splitlines()
+        tree = frozenset(f for ref in (base_ref, "HEAD")
+                         for f in _git(wt, "ls-tree", "-r", "--name-only", ref, env=env).splitlines())
         (out / "diff.patch").write_text(diff, encoding="utf-8")
         event = tmp / "event.json"
         event.write_text(json.dumps({"pull_request": {
@@ -277,7 +308,7 @@ def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
             "head": {"sha": sha}}, "repository": {"full_name": pr["repo"]}}), encoding="utf-8")
         env.update(GITHUB_EVENT_PATH=str(event), GITHUB_REPOSITORY=pr["repo"], GITHUB_EVENT_NAME="pull_request")
         c = Ctx(tools or home / "tools", tmp, base_ref, root,
-                any(f.endswith("/verdicts/human.json") for f in files))
+                any(f.endswith("/verdicts/human.json") for f in files), tree)
         for s in recipe(name, c):
             senv = dict(env)
             if s.trusted_paths:
