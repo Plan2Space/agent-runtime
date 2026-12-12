@@ -22,10 +22,21 @@ class WallSource:
         return make_sample(now_ns, 55.0, uuid=FAKE_UUID, used_mib=4000.0)
 
 
+class StepClock:
+    """Arbiter clock that only moves when the test moves it (#122): staleness of the monitor stamp is judged on it, so a
+    monitor thread starved of CPU cannot make a beating monitor look dead."""
+
+    def __init__(self):
+        self.ns = 10**12
+
+    def __call__(self):
+        return self.ns
+
+
 @pytest.fixture
 def clock_kw():
     """The arbiter clock for the tests that run the monitor thread."""
-    return {}
+    return {"clock_ns": StepClock()}
 
 
 def wait_for(predicate, seconds=3.0):
@@ -37,8 +48,8 @@ def wait_for(predicate, seconds=3.0):
     return False
 
 
-def test_the_monitor_beats_and_opens_the_gate_without_waiting_one_interval(tmp_path):
-    arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=0.5)
+def test_the_monitor_beats_and_opens_the_gate_without_waiting_one_interval(tmp_path, clock_kw):
+    arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=0.5, **clock_kw)
     mon = GpuMonitor(arb, interval_s=0.05)
     mon.start()
     try:
@@ -49,12 +60,12 @@ def test_the_monitor_beats_and_opens_the_gate_without_waiting_one_interval(tmp_p
         mon.stop()
 
 
-def test_a_stopped_monitor_closes_the_gate_after_the_stale_limit(tmp_path):
-    arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=0.3)
+def test_a_stopped_monitor_closes_the_gate_after_the_stale_limit(tmp_path, clock_kw):
+    arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=0.3, **clock_kw)
     mon = GpuMonitor(arb, interval_s=0.05)
     mon.start()
     mon.stop()
-    time.sleep(0.5)
+    clock_kw["clock_ns"].ns += 500_000_000                 # past the stale limit, on the arbiter's clock
     r = arb.request("a", "x", 1000.0, 111, peak_proven=True)
     assert not r.granted and r.reasons == (REASON_TELEMETRY,) and "monitor" in r.detail
 
