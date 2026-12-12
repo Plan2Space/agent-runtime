@@ -62,6 +62,8 @@ PROBE_IDLE_SLACK_MIB = 1024.0
 PROBE_APPROVAL_RE = re.compile(r"APROVADO HIGH [0-9a-f]{40}")
 PROVEN_REPEATS = 3           # a proven peak is the largest of at least 3 PROVEN probes of the same key
 PEAK_TTL_S = 30 * 86400.0    # and expires; a new driver or Ollama version is a new key anyway
+PEAK_MARGIN = 0.10           # a lease admitted by proof asks the proven peak plus this share,
+PEAK_MARGIN_MIN_MIB = 512.0  # and at least this much (P2S-GPU-RESOURCE-SAFETY-001 §2.1)
 BOOT_TOLERANCE_S = 30.0      # the boot time is derived from the wall clock, which jitters
 MAX_PID = 2**32 - 1
 WAITER_TTL_S = 3600.0
@@ -613,9 +615,12 @@ class GpuArbiter:
                                     f"{idle_max:.0f} MiB (reserve + {PROBE_IDLE_SLACK_MIB:.0f})", events)
         else:
             known = None if proof is None else self._proven(db, proof.id())
-            if known is not None and vram_mib < known:
-                return self._refuse(db, owner, workload, now, (REASON_MEMORY,),
-                                    f"asks {vram_mib:.0f} MiB, the proven peak of this key is {known:.0f} MiB", events)
+            if known is not None:
+                floor = known + max(PEAK_MARGIN * known, PEAK_MARGIN_MIN_MIB)
+                if vram_mib < floor:
+                    return self._refuse(db, owner, workload, now, (REASON_MEMORY,),
+                                        f"asks {vram_mib:.0f} MiB, the proven peak of this key is {known:.0f} MiB and the "
+                                        f"lease must ask at least {floor:.0f} with the margin", events)
             proven = self._covered(known, peak_proven)
         if probe is None and not proven:
             if not isolated:

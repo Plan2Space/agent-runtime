@@ -124,14 +124,14 @@ def test_three_proven_probes_admit_above_the_cap(world):
     arb, _, _, events = world
     prove(world, model_key())
     events.clear()
-    adm = ask(arb, 8100.0, proof=model_key())
+    adm = ask(arb, 8800.0, proof=model_key())
     assert adm.granted, adm.detail
     assert [d["isolated_benchmark"] for n, d in events if n == "GPU_LEASE_GRANTED"] == [False]
 
 
 def test_two_probes_are_not_a_proof(world):
     prove(world, model_key(), peaks=(7900.0, 8000.0))
-    adm = ask(world[0], 8100.0, proof=model_key())
+    adm = ask(world[0], 8800.0, proof=model_key())
     assert not adm.granted and "not proven" in adm.detail
 
 
@@ -146,19 +146,19 @@ def test_a_lease_smaller_than_the_proven_peak_is_refused(world, isolated):
                                     {"driver": "611.00"}, {"digest": "5" * 64}, {"num_batch": 512}])
 def test_a_key_that_diverges_from_the_probed_one_is_refused(world, change):
     prove(world, model_key())
-    assert not ask(world[0], 8100.0, proof=model_key(**change)).granted
+    assert not ask(world[0], 8800.0, proof=model_key(**change)).granted
 
 
 def test_a_proof_of_another_gpu_does_not_count(world):
     prove(world, model_key())
     world[1].uuid = OTHER_GPU
-    assert not ask(world[0], 8100.0, proof=model_key()).granted
+    assert not ask(world[0], 8800.0, proof=model_key()).granted
 
 
 def test_an_expired_proof_is_refused(world):
     prove(world, model_key())
     world[2].ns += 31 * 86400 * NS_PER_S
-    assert not ask(world[0], 8100.0, proof=model_key()).granted
+    assert not ask(world[0], 8800.0, proof=model_key()).granted
 
 
 def test_a_proof_and_a_probe_exclude_each_other(world):
@@ -168,15 +168,15 @@ def test_a_proof_and_a_probe_exclude_each_other(world):
 
 def test_gpu_slot_takes_the_proof(world):
     prove(world, model_key())
-    with gpu_slot(world[0], "job", "work", 8100.0, proof=model_key(), heartbeat_s=10.0) as slot:
-        assert slot.lease.vram_mib == 8100.0
+    with gpu_slot(world[0], "job", "work", 8800.0, proof=model_key(), heartbeat_s=10.0) as slot:
+        assert slot.lease.vram_mib == 8800.0
 
 
 # ------------------------------------------------------------------------------------------------ engine key
 def test_an_engine_key_is_proven_and_admits_a_render(world):
     prove(world, render_key(), peaks=(7000.0, 7500.0, 7200.0))
-    assert ask(world[0], 7600.0, proof=render_key()).granted
-    assert not ask(world[0], 7400.0, proof=render_key()).granted          # below the largest proven
+    assert ask(world[0], 8250.0, proof=render_key()).granted
+    assert not ask(world[0], 8249.0, proof=render_key()).granted          # below the largest proven + 10 %
 
 
 @pytest.mark.parametrize("change", [{"kind": "build", "vray_version": "", "resolution": "", "render_device": "", "preset": ""},
@@ -185,7 +185,7 @@ def test_an_engine_key_is_proven_and_admits_a_render(world):
                                     {"scene_class": "apartment"}, {"resolution": "3840x2160"}, {"driver": "611.00"}])
 def test_a_different_engine_setup_is_not_covered(world, change):
     prove(world, render_key())
-    assert not ask(world[0], 8100.0, proof=render_key(**change)).granted
+    assert not ask(world[0], 8800.0, proof=render_key(**change)).granted
 
 
 def test_an_engine_key_of_another_gpu_is_refused_even_as_a_probe(world):
@@ -257,7 +257,7 @@ def test_a_later_probe_over_the_ceiling_revokes_the_proof(world):
     assert arb.proven_peak(model_key()) is None
 
 
-def granted(world, mib=8100.0, workload="chat"):
+def granted(world, mib=8800.0, workload="chat"):
     clock = world[2]
     clock.ns += 10 * NS_PER_S
     adm = world[0].request("job", workload, mib, 222, proof=model_key())
@@ -310,7 +310,7 @@ def test_using_more_than_the_lease_asked_revokes_the_proof(world):
     arb, src, _, events = world
     prove(world, model_key())
     lease = granted(world)
-    src.used = 2300.0 + 8100.0 + 512.0                       # exactly the tolerance: kept
+    src.used = 2300.0 + 8800.0 + 512.0                       # exactly the tolerance: kept
     arb.tick()
     assert arb.proven_peak(model_key()) == pytest.approx(8000.0)
     src.used += 1.0
@@ -338,3 +338,17 @@ def test_a_revocation_cannot_be_undone(world, statement):
     arb.report_oom("chat")
     with sqlite3.connect(arb.path) as db, pytest.raises(sqlite3.DatabaseError):
         db.execute(statement)
+
+
+@pytest.mark.parametrize("peak, floor", [(8000.0, 8800.0), (2000.0, 2512.0)])     # +10 %, at least 512 MiB
+def test_a_proven_lease_asks_the_peak_plus_the_margin(world, peak, floor):
+    arb = world[0]
+    for _ in range(3):
+        record, lease = measure(world, model_key(), peak, size=int(peak) * 2**20)
+        assert record.verdict is Verdict.PROVEN, record.detail
+        arb.record_peak(lease, record)
+        arb.release(lease)
+    world[2].ns += 10 * NS_PER_S
+    short = ask(world[0], floor - 1, proof=model_key())
+    assert not short.granted and f"{floor:.0f}" in short.detail, short.detail
+    assert ask(world[0], floor, proof=model_key()).granted

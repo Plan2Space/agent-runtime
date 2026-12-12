@@ -94,7 +94,7 @@ Verificação por mutação (`E:\Claude\data\runs\p2s-gpu-safety\mutate.py`, tel
 - Dois arquivos de árbitro para a mesma GPU desfazem o "um só": o caminho precisa ser fixo (M3).
 - Chamadas diretas ao Ollama ou V-Ray fora do runtime só são notadas pela carga externa e pela VRAM.
 - Acima do teto isolado, uma lease só é admitida por **prova gravada**: `request(..., proof=chave)` com `proven_peak()` da
-  chave nesta GPU (3 sondas PROVEN, 30 dias, revogada por OOM ou INVALID posterior), pedindo pelo menos esse pico.
+  chave nesta GPU (3 sondas PROVEN, 30 dias, revogada por OOM ou INVALID posterior), pedindo pelo menos esse pico mais 10 % (mínimo 512 MiB).
   `peak_proven` é aceito e **ignorado**. Sem prova, só benchmark isolado até o teto.
 - Chaves: `ProbeKey` (modelo) e `EngineKey` (build SketchUp ou render V-Ray: versões, classe de cena, resolução, device de
   render, preset, GPU e driver; sem commit do motor nem fixture). O árbitro não confere se o chamador vai rodar o que a
