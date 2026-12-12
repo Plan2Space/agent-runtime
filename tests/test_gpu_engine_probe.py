@@ -24,12 +24,20 @@ class Clock:
         return self.ns
 
 
+VRAY_PID, SKETCHUP_PID, OTHER_PID = 111, 222, 333
+
+
 class Source:
-    used, util = BASE, 3.0
+    used, util = BASE, 3.0          # ``util`` is what the vray.exe process does; ``other_util`` another process
+    other_util, stamp = 0.0, 0
+
+    def process_utilization(self, since_us):
+        self.stamp += 1
+        return [(VRAY_PID, int(self.util), self.stamp), (OTHER_PID, int(self.other_util), self.stamp)]
 
     def read(self, now_ns):
         s = make_sample(now_ns, 45.0, uuid=FAKE_UUID, used_mib=self.used)
-        return s.__class__(**{**s.__dict__, "util_gpu_pct": self.util})
+        return s.__class__(**{**s.__dict__, "util_gpu_pct": max(self.util, self.other_util)})
 
 
 def key(kind="render", **kw) -> EngineKey:
@@ -46,7 +54,7 @@ class Machine:
     def __init__(self, tmp_path, kind="render", *, used=LOADED, util=95.0, rc=0, ticks=TICKS, frame_s=10.0,
                  size=(1600, 900), flags=("-rtEngine=7", "-rtNoise=0.02"), sketchup="26.0.429", vray="7.0",
                  status="OK", verdict="PASS", frames=("day_a",), log="", orphan=False, image=None, export_ticks=0,
-                 busy_ticks=None):
+                 busy_ticks=None, other=0.0):
         image = image or ("vray.exe" if kind == "render" else "SketchUp.exe")
         self.__dict__.update(locals())
         self.clock, self.src = Clock(), Source()
@@ -70,6 +78,7 @@ class Machine:
         self.commands.append(cmd)
         self.run_dir = self.out / cmd[cmd.index("--run-id") + 1]
         self.running, self.src.used, self.src.util = {self.image}, self.used, self.util
+        self.src.other_util = self.other          # another program starts using the GPU once the render is running
         if self.export_ticks:                      # SketchUp exporting the scene, GPU busy, before V-Ray starts
             self.running, self.src.util = {"SketchUp.exe"}, 95.0
         log.write_text(self.log, encoding="utf-8")
@@ -81,7 +90,7 @@ class Machine:
     def finish(self, code):
         self.code = code
         self.running = {"vray.exe"} if self.orphan else set()
-        self.src.used, self.src.util = BASE, 3.0
+        self.src.used, self.src.util, self.src.other_util = BASE, 3.0, 0.0
         self.run_dir.mkdir(parents=True, exist_ok=True)
         if self.kind == "build":
             manifest, name = {"sketchup": {"version": self.sketchup}}, "run_manifest.json"
@@ -115,12 +124,15 @@ class Machine:
             if self.left <= 0:
                 self.finish(self.rc)
 
+    def table(self):
+        return {n: {VRAY_PID if n == "vray.exe" else SKETCHUP_PID} for n in self.running}
+
     def run(self, k=None, approve=True, **kw):
         k = k or key(self.kind)
         if approve:
             self.arb.approve_probe(k, approval_ref="APROVADO HIGH " + "a" * 40, approved_by="t")
         args = {"repo": self.repo, "python": str(self.python), "out_dir": self.out, "ceiling_mib": 9000.0,
-                "driver_version": lambda: "610.88", "processes": lambda: set(self.running), "start": self.start,
+                "driver_version": lambda: "610.88", "processes": self.table, "start": self.start,
                 "kill": self.kill, "clock_ns": self.clock, "sleep": self.sleep}
         args.update(kw)
         return ep.run_probe(self.arb, self.src, k, self.job, **args)
@@ -170,7 +182,7 @@ def test_only_a_complete_run_that_used_the_gpu_is_proven(tmp_path, change, verdi
 
 def test_a_run_whose_engine_process_was_never_seen_is_failed(tmp_path):
     m = Machine(tmp_path)
-    out = m.run(processes=lambda: set())
+    out = m.run(processes=lambda: {})
     assert out["verdict"] == "FAILED" and "not running" in out["detail"], out
 
 
@@ -203,7 +215,7 @@ def test_an_error_while_watching_kills_the_child_and_is_recorded(tmp_path):
     def processes():
         if m.commands and m.code is None:
             raise OSError("tasklist broke")
-        return set(m.running)
+        return m.table()
     out = m.run(processes=processes)
     assert out["verdict"] == "FAILED" and "tasklist broke" in out["detail"] and m.killed == 1, out
     assert "; " in out["detail"]                                  # the meter's own detail is kept too
@@ -215,7 +227,7 @@ def test_an_interrupted_probe_kills_the_child(tmp_path):
     def processes():
         if m.commands:
             raise KeyboardInterrupt
-        return set()
+        return {}
     with pytest.raises(KeyboardInterrupt):
         m.run(processes=processes)
     assert m.killed == 1
@@ -252,7 +264,7 @@ def test_without_an_approval_nothing_runs(tmp_path):
 
 def test_an_engine_opened_while_the_lease_was_granted_stops_the_probe_and_is_recorded(tmp_path):
     m = Machine(tmp_path)
-    answers = [set(), {"vray.exe"}]
+    answers = [{}, {"vray.exe": {VRAY_PID}}]
     out = m.run(processes=lambda: answers.pop(0))
     assert out["verdict"] == "FAILED" and "while the lease" in out["detail"] and m.commands == [], out
     assert m.records() == ["FAILED"]
@@ -283,6 +295,52 @@ def test_the_process_table_is_read_once_and_by_exact_image_name(monkeypatch):
 
     def run(cmd, **kw):
         calls.append(cmd)
-        return type("P", (), {"stdout": b'"vray.exe","12","Console"\r\n"notSketchUp.exe","13","Console"\r\n'})()
+        return type("P", (), {"stdout": b'"vray.exe","12","Console"\r\n"notSketchUp.exe","13","Console"\r\n'
+                                         b'"VRAY.EXE","14","Console"\r\n'})()
     monkeypatch.setattr(ep.subprocess, "run", run)
-    assert ep.running_images() == {"vray.exe"} and len(calls) == 1
+    assert ep.running_images() == {"vray.exe": {12, 14}} and len(calls) == 1
+
+
+# ------------------------------------------------------------------------------------- the GPU work must be vray's own
+def test_another_process_keeping_the_gpu_busy_does_not_prove_a_cpu_render(tmp_path):
+    m = Machine(tmp_path, util=3.0, other=95.0)
+    out = m.run()
+    assert out["verdict"] == "INVALID" and "vray.exe was busy on the GPU for 0 s" in out["detail"], out
+
+
+def test_two_vray_processes_at_once_are_not_attributable(tmp_path):
+    m = Machine(tmp_path)
+    one = m.table
+
+    def table():
+        found = one()
+        if "vray.exe" in found:
+            found["vray.exe"] = {VRAY_PID, OTHER_PID}
+        return found
+    m.table = table
+    out = m.run()
+    assert out["verdict"] == "INVALID" and "more than one vray.exe" in out["detail"], out
+
+
+def test_without_per_process_data_nothing_is_proven(tmp_path):
+    m = Machine(tmp_path)
+
+    def broken(since_us):
+        raise OSError("not supported")
+    m.src.process_utilization = broken
+    out = m.run()
+    assert out["verdict"] in ("FAILED", "ABORTED_TELEMETRY") and m.records() == [out["verdict"]], out
+    assert m.killed == 1
+
+
+def test_only_newer_per_process_samples_are_asked_for(tmp_path):
+    m = Machine(tmp_path)
+    real, asked = m.src.process_utilization, []
+
+    def spy(since_us):
+        asked.append(since_us)
+        return real(since_us)
+    m.src.process_utilization = spy
+    assert m.run()["verdict"] == "PROVEN"
+    assert asked == sorted(asked) and asked[0] == 0 and asked[-1] > 0
+
