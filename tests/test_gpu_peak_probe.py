@@ -841,3 +841,47 @@ def test_an_older_branch_database_gets_the_approval_id_column(tmp_path):        
     GpuArbiter(db, Source(), clock_ns=Clock(), monitor_required=False)
     with sqlite3.connect(db) as con:
         assert "approval_id" in [r[1] for r in con.execute("PRAGMA table_info(gpu_probe_attempt)")]
+
+
+# ------------------------------------------------------------------------------------------------ slot and duck-typed arbiters
+class _Admit:
+    granted, reasons, detail, retry_after_s = False, ("NOPE",), "refused", None
+
+
+class _NoProbeArbiter:
+    """An arbiter (a test fake of another module, say) whose request() predates peak_probe."""
+    lease_seconds = 30.0
+
+    def __init__(self):
+        self.kwargs = None
+
+    def request(self, owner, workload, vram_mib, pid, *, peak_proven=False, isolated_benchmark=False):
+        self.kwargs = {"peak_proven": peak_proven, "isolated_benchmark": isolated_benchmark}
+        return _Admit()
+
+
+def test_a_slot_without_a_probe_works_with_an_arbiter_that_has_no_probe_parameter():
+    from agent_runtime.gpu.slot import GpuRefused, gpu_slot
+    arb = _NoProbeArbiter()
+    with pytest.raises(GpuRefused):
+        with gpu_slot(arb, "o", "w", 100.0, heartbeat_s=5.0):
+            pass
+    assert arb.kwargs == {"peak_proven": False, "isolated_benchmark": False}
+
+
+def test_a_probe_always_reaches_request_and_an_arbiter_without_it_fails_loudly():
+    from agent_runtime.gpu.slot import gpu_slot
+    with pytest.raises(TypeError, match="peak_probe"):
+        with gpu_slot(_NoProbeArbiter(), "o", "w", 100.0, heartbeat_s=5.0, peak_probe=key()):
+            pass
+    seen = {}
+
+    class Recording(_NoProbeArbiter):
+        def request(self, *a, peak_probe=None, **kw):
+            seen["probe"] = peak_probe
+            return _Admit()
+    from agent_runtime.gpu.slot import GpuRefused
+    with pytest.raises(GpuRefused):
+        with gpu_slot(Recording(), "o", "w", 100.0, heartbeat_s=5.0, peak_probe=key()):
+            pass
+    assert seen["probe"] == key()

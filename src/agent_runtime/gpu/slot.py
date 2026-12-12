@@ -91,8 +91,11 @@ def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *,
              heartbeat_s: float = 10.0) -> Iterator[SlotHandle]:
     if heartbeat_s <= 0 or heartbeat_s * 3 > arbiter.lease_seconds * (1 + 1e-9):
         raise ValueError("heartbeat_s must be positive and at most a third of the lease")
+    # peak_probe goes to request() only when there is a probe: an arbiter whose request() predates it (a duck-typed
+    # fake) still serves ordinary slots, and with a probe present a request() that does not take it raises TypeError
+    probe = {} if peak_probe is None else {"peak_probe": peak_probe}
     admission = arbiter.request(owner, workload, vram_mib, pid or os.getpid(), peak_proven=peak_proven,
-                                isolated_benchmark=isolated_benchmark, peak_probe=peak_probe)
+                                isolated_benchmark=isolated_benchmark, **probe)
     if not admission.granted:
         raise GpuRefused(admission)
     handle = SlotHandle(arbiter, admission.lease)
