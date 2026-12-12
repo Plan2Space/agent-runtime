@@ -1,5 +1,6 @@
 """GpuMonitor: it beats, a failure is counted not raised, and a stopped monitor closes the gate."""
 
+import threading
 import time
 
 import pytest
@@ -19,6 +20,12 @@ class WallSource:
         if self.fail:
             raise RuntimeError("driver exploded")
         return make_sample(now_ns, 55.0, uuid=FAKE_UUID, used_mib=4000.0)
+
+
+@pytest.fixture
+def clock_kw():
+    """The arbiter clock for the tests that run the monitor thread."""
+    return {}
 
 
 def wait_for(predicate, seconds=3.0):
@@ -93,3 +100,25 @@ def test_the_command_line_beats_once_and_exits(tmp_path, monkeypatch):
     assert monitor_module.main(["--db", str(tmp_path / "g.sqlite"), "--once"]) == 0
     arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=5.0)
     assert arb.request("a", "x", 1000.0, 111, peak_proven=True).granted        # the beat from main() left the stamp
+
+
+# ---- #122: CPU load must not decide these tests ------------------------------------------------------------------
+
+def test_a_starved_monitor_thread_does_not_close_the_gate_on_arbiter_time_that_stood_still(tmp_path, clock_kw):
+    """The monitor thread gets no CPU for longer than the stale limit (real time), as under load. Staleness is judged
+    on the arbiter's clock, so a test that means "the monitor is beating" must not let real time leak into it."""
+    arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=0.5, **clock_kw)
+    mon = GpuMonitor(arb, interval_s=0.05)
+    mon.start()
+    try:
+        assert wait_for(lambda: mon.beats >= 4)
+        real, gate = arb.tick, threading.Event()
+        arb.tick = lambda: (gate.wait(), real())[1]
+        try:
+            time.sleep(0.8)                                # longer than the 0.5 s stale limit
+            assert arb.request("a", "x", 1000.0, 111, peak_proven=True).granted
+        finally:
+            gate.set()
+            arb.tick = real
+    finally:
+        mon.stop()
