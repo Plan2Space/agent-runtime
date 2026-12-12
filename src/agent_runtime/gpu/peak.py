@@ -299,6 +299,9 @@ class PeakMeter:
         spread = max(self._post) - min(self._post)
         if spread > BASE_SPREAD_MIB:
             return Verdict.INVALID, f"post baseline unsteady: spread {spread:.0f} MiB > {BASE_SPREAD_MIB:.0f}"
+        if post < self._base - RECOVERY_TOLERANCE_MIB:
+            return Verdict.INVALID, (f"post baseline {post:.0f} MiB is more than {RECOVERY_TOLERANCE_MIB:.0f} below the pre "
+                                     f"baseline {self._base:.0f}: memory outside the probe changed")
         if not recovered:
             return Verdict.INVALID, (f"VRAM did not come back: post {post:.0f} MiB vs pre {self._base:.0f} "
                                      f"(tolerance {RECOVERY_TOLERANCE_MIB:.0f}, GPU-R07)")

@@ -483,11 +483,9 @@ def test_records_are_append_only_and_keep_the_r13_fields(world):
                 db.execute(sql)
 
 
-_REFS = iter("0123456789")
-
-
 def records(arb, src, clock, peaks):
-    approve(arb, max_attempts=10, cooldown_s=0, ref="APROVADO HIGH " + next(_REFS) * 40)
+    n = len(arb.probe_approvals(key())) + 1                                # a reference no other approval here uses
+    approve(arb, max_attempts=10, cooldown_s=0, ref="APROVADO HIGH " + f"{n:x}".rjust(40, "0"))
     for p in peaks:
         adm = probe(arb)
         assert adm.granted, adm.detail
@@ -792,3 +790,54 @@ def test_an_oom_with_a_ceiling_above_the_lease_is_still_recorded_and_revokes(wor
     m.oom("CUDA error: out of memory")
     arb.record_peak(adm.lease, m.finish(), run_id="oom")
     assert arb.proven_peak(key()) is None
+
+
+# ------------------------------------------------------------------------------------------------ review round 5
+@pytest.mark.parametrize("bad, name", [
+    ({"baseline_pre_mib": 50000.0, "peak_mib": 20000.0, "peak_delta_mib": 17700.0}, "post vs pre baseline"),  # inflated pre
+    ({"baseline_pre_mib": float("nan")}, "baselines finite"), ({"baseline_post_mib": float("inf")}, "baselines finite"),
+    ({"baseline_pre_mib": 0.0}, "baselines finite"),
+    ({"peak_delta_mib": 9000.0 + 512 + 1, "peak_mib": 11813.0, "baseline_pre_mib": 2300.0,
+      "baseline_post_mib": 2300.0}, "delta vs ceiling"),
+    ({"duration_s": 0.0}, "duration_s")])
+def test_a_proven_record_with_impossible_baselines_or_delta_is_refused(world, bad, name):       # M-A, L-2
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    with pytest.raises(ValueError, match=re.escape(name)):
+        arb.record_peak(lease, rec.__class__(**{**rec.__dict__, **bad}), run_id="r1")
+
+
+def test_a_post_baseline_far_below_the_pre_one_is_invalid(world):                               # M-A, meter side
+    _, src, clock, _ = world
+    rec = clean_probe(src, clock, post=1700.0)                             # 600 MiB under the 2300 pre baseline
+    assert rec.verdict is Verdict.INVALID and "post baseline" in rec.detail
+
+
+def test_an_oom_with_non_finite_numbers_is_still_recorded_and_revokes(world):                  # L-1
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    approve(arb, max_attempts=1, cooldown_s=0, ref="APROVADO HIGH " + "8" * 40)
+    adm = probe(arb)
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.oom("CUDA error: out of memory")
+    rec = m.finish()
+    rec = rec.__class__(**{**rec.__dict__, "ceiling_mib": float("nan"), "duration_s": float("inf"),
+                           "max_gap_s": float("nan")})
+    arb.record_peak(adm.lease, rec, run_id="oom")
+    assert arb.proven_peak(key()) is None
+    row = arb.peak_records(key())[-1]
+    assert row["verdict"] == "OOM" and row["ceiling_mib"] is None and row["duration_s"] is None
+
+
+def test_an_older_branch_database_gets_the_approval_id_column(tmp_path):                        # L-2, migration
+    import sqlite3
+    db = tmp_path / "gpu.sqlite"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE gpu_probe_attempt (key_id TEXT NOT NULL, owner TEXT NOT NULL, token INTEGER NOT NULL,"
+                    " granted_wall_ns INTEGER NOT NULL)")
+    GpuArbiter(db, Source(), clock_ns=Clock(), monitor_required=False)
+    with sqlite3.connect(db) as con:
+        assert "approval_id" in [r[1] for r in con.execute("PRAGMA table_info(gpu_probe_attempt)")]

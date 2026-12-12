@@ -104,8 +104,8 @@ CREATE TABLE IF NOT EXISTS gpu_probe_attempt (key_id TEXT NOT NULL, approval_id 
 CREATE TABLE IF NOT EXISTS gpu_peak_record (
   key_id TEXT NOT NULL, key_json TEXT NOT NULL, run_id TEXT, gpu_uuid TEXT NOT NULL, owner TEXT NOT NULL,
   token INTEGER NOT NULL, profile TEXT NOT NULL, verdict TEXT NOT NULL, detail TEXT, baseline_pre_mib REAL,
-  baseline_post_mib REAL, peak_mib REAL, peak_delta_mib REAL, ceiling_mib REAL NOT NULL, duration_s REAL NOT NULL,
-  samples INTEGER NOT NULL, max_gap_s REAL NOT NULL, max_step_mib REAL, max_temp_c REAL, load_confirmed INTEGER NOT NULL,
+  baseline_post_mib REAL, peak_mib REAL, peak_delta_mib REAL, ceiling_mib REAL, duration_s REAL,
+  samples INTEGER NOT NULL, max_gap_s REAL, max_step_mib REAL, max_temp_c REAL, load_confirmed INTEGER NOT NULL,
   workload_completed INTEGER NOT NULL, vram_recovered INTEGER NOT NULL, measured_wall_ns INTEGER NOT NULL,
   UNIQUE(key_id, token));
 CREATE TRIGGER IF NOT EXISTS gpu_peak_record_no_update BEFORE UPDATE ON gpu_peak_record
@@ -161,12 +161,20 @@ def _check_proven(r) -> None:
         return
     from .peak import MAX_GAP_S, MAX_PROBE_S, MIN_LOAD_SAMPLES, RECOVERY_TOLERANCE_MIB
     peak, delta, ceiling = r.peak_mib, r.peak_delta_mib, r.ceiling_mib
-    bases = [b for b in (r.baseline_pre_mib, r.baseline_post_mib) if b is not None]
+    pre, post = r.baseline_pre_mib, r.baseline_post_mib
+    bases = [b for b in (pre, post) if b is not None]
+    finite_bases = len(bases) == 2 and all(_finite(b) and b > 0 for b in bases)
     low = None if peak is None or delta is None else peak - delta        # the lowest baseline the meter used
     problems = [n for n, bad in (("samples", r.samples < MIN_LOAD_SAMPLES),
                                  ("peak_mib", peak is None or not _finite(peak) or peak <= 0),
                                  ("ceiling_mib", not _finite(ceiling) or ceiling <= 0),
                                  ("peak_delta_mib", delta is None or not _finite(delta) or not delta > 0),
+                                 ("baselines finite", not finite_bases),
+                                 # the meter calls a post baseline far below the pre one contamination (INVALID): an
+                                 # inflated pre baseline would otherwise disarm the ceiling
+                                 ("post vs pre baseline", not finite_bases or post < pre - RECOVERY_TOLERANCE_MIB),
+                                 ("delta vs ceiling", not finite_bases or delta is None or not _finite(ceiling)
+                                  or delta > ceiling + RECOVERY_TOLERANCE_MIB + max(0.0, pre - post)),
                                  # the ceiling bounds what the meter watches (peak - pre baseline); the recorded delta
                                  # can exceed it by the tolerated dip or by a lower post baseline
                                  ("peak - baseline_pre vs ceiling", peak is None or r.baseline_pre_mib is None
@@ -713,14 +721,15 @@ class GpuArbiter:
                           (record.key.id(), lease.token)).fetchone() is not None:
                 raise PermissionError(f"lease token {lease.token} already recorded its probe: one probe, one record")
             r = record
+            num = (lambda v: v if v is not None and _finite(v) else None) if r.verdict.value != "PROVEN" else (lambda v: v)
             db.execute("INSERT INTO gpu_peak_record(key_id,key_json,run_id,gpu_uuid,owner,token,profile,verdict,detail,"
                        "baseline_pre_mib,baseline_post_mib,peak_mib,peak_delta_mib,ceiling_mib,duration_s,samples,max_gap_s,"
                        "max_step_mib,max_temp_c,load_confirmed,workload_completed,vram_recovered,measured_wall_ns) "
                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (r.key.id(), json.dumps(asdict(r.key), sort_keys=True), run_id, lease.gpu_uuid, lease.owner,
-                        lease.token, self._profile(db).value, r.verdict.value, r.detail, r.baseline_pre_mib,
-                        r.baseline_post_mib, r.peak_mib, r.peak_delta_mib, r.ceiling_mib, r.duration_s, r.samples,
-                        r.max_gap_s, r.max_step_mib, r.max_temp_c, int(r.load_confirmed), int(r.workload_completed),
+                        lease.token, self._profile(db).value, r.verdict.value, r.detail, num(r.baseline_pre_mib),
+                        num(r.baseline_post_mib), num(r.peak_mib), num(r.peak_delta_mib), num(r.ceiling_mib),
+                        num(r.duration_s), r.samples, num(r.max_gap_s), num(r.max_step_mib), num(r.max_temp_c), int(r.load_confirmed), int(r.workload_completed),
                         int(r.vram_recovered), self._wall()))
             events.append(("GPU_PEAK_RECORDED", {"run_id": run_id, "gpu": lease.gpu_uuid, "owner": lease.owner,
                                                  "token": lease.token, "key_id": r.key.id(), "model": r.key.model,
