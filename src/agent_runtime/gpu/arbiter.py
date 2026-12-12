@@ -914,18 +914,30 @@ class GpuArbiter:
             self._revoke(db, row["proof_key"], row["token"],
                          f"{used:.0f} MiB used by a lease of {row['vram_mib']:.0f} MiB", events)
 
+    def has_hold(self) -> bool:
+        with self._mutex, self._tx() as db:
+            return db.execute("SELECT 1 FROM gpu_hold LIMIT 1").fetchone() is not None
+
     def sample_if_held(self, unless_beaten_within_s: float) -> bool:
-        """One beat on behalf of a hold that nobody else is sampling (#126). ``False`` when there is no hold. It reads
-        nothing while somebody else stamped the watchdog within ``unless_beaten_within_s``. The hold is lifted only by
-        the rule of ``_settle_hold``; nothing here clears it."""
+        """One sample for a hold that nobody else is measuring (#126). ``False`` when there is no hold. It reads nothing
+        while the monitor, or another sampler, did so within ``unless_beaten_within_s``. It never stamps the monitor
+        watchdog: admission still needs a real monitor. The hold is lifted only by the rule of ``_settle_hold``."""
         with self._mutex, self._tx() as db:
             now = self._clock()
             if db.execute("SELECT 1 FROM gpu_hold LIMIT 1").fetchone() is None:
                 return False
-            last = self._get(db, "monitor_ns")
-        if last and 0 <= now - int(last) < unless_beaten_within_s * NS_PER_S:
+            stamps = [self._get(db, key) for key in ("monitor_ns", "hold_sample_ns")]
+        if any(s and 0 <= now - int(s) < unless_beaten_within_s * NS_PER_S for s in stamps):
             return True
-        self.tick()
+        events: list[tuple[str, dict]] = []
+        sample = self._read()
+        with self._mutex, self._tx() as db:
+            now = self._clock()
+            self._enter(db, now, events)
+            self._thermal(db, sample, now)
+            self._settle_hold(db, sample, now, events)
+            self._put(db, "hold_sample_ns", str(now))
+        self._emit(events)
         return True
 
     def routing_free_vram_mib(self) -> int:

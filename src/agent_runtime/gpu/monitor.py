@@ -12,9 +12,9 @@ signals any workload.
 from __future__ import annotations
 
 import argparse
+import os
 import threading
 import time
-import weakref
 from collections.abc import Callable
 
 from .arbiter import GpuArbiter
@@ -22,33 +22,40 @@ from .arbiter import GpuArbiter
 DEFAULT_INTERVAL_S = 2.0
 HOLD_SAMPLER_MAX_ERRORS = 30      # consecutive: a broken driver or database ends the sampler, the next asker starts one
 
-_samplers: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_samplers: dict[str, threading.Thread] = {}         # one per arbiter file, however many arbiter objects open it
 _samplers_lock = threading.Lock()
 
 
 def sample_while_held(arbiter: GpuArbiter) -> None:
-    """Keep a hold sampled from this process until it settles, so it does not depend on whoever held the lease keeping
-    a monitor alive (#126). At most one daemon thread per arbiter; it ends when there is no hold, or with the process."""
+    """Keep a hold measured from this process until it settles, so it does not depend on whoever held the lease keeping
+    a monitor alive (#126). It is not a monitor: admission still needs one. At most one daemon thread per arbiter file;
+    it ends when there is no hold, or with the process (a short process leaves the hold to the next one that asks)."""
+    key = os.path.normcase(os.path.abspath(arbiter.path))
     with _samplers_lock:
-        running = _samplers.get(arbiter)
+        running = _samplers.get(key)
         if running is not None and running.is_alive():
             return
-        thread = threading.Thread(target=_sample_hold, args=(arbiter,), name="gpu-hold-sampler", daemon=True)
-        _samplers[arbiter] = thread
+        thread = threading.Thread(target=_sample_hold, args=(arbiter, key), name=f"gpu-hold-sampler:{arbiter.path}", daemon=True)
+        _samplers[key] = thread
         thread.start()
 
 
-def _sample_hold(arbiter: GpuArbiter) -> None:
+def _sample_hold(arbiter: GpuArbiter, key: str) -> None:
     errors = 0
     interval = min(DEFAULT_INTERVAL_S, arbiter.thermal_stale_after_s / 2)
     while errors < HOLD_SAMPLER_MAX_ERRORS:
         try:
             if not arbiter.sample_if_held(unless_beaten_within_s=interval * 0.75):
-                return
+                with _samplers_lock:                # a release between the two looks must not be left without a sampler
+                    if not arbiter.has_hold():
+                        _samplers.pop(key, None)
+                        return
             errors = 0
         except Exception:
             errors += 1
         time.sleep(interval)
+    with _samplers_lock:
+        _samplers.pop(key, None)
 
 
 class GpuMonitor:
