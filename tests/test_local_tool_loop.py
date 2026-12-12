@@ -788,3 +788,41 @@ def test_a_refusal_at_construction_is_json_and_exit_2_never_a_traceback(tmp_path
     rc = ltl.main(_cli(tmp_path, **over))
     out = json.loads(capsys.readouterr().out)
     assert rc == 2 and out["status"] == "FAILED" and out["error"]["code"] == code and out["error"]["message"]
+
+
+# ------------------------------------------------------------------------------------------------------- ELC-02
+class ReportingEngine(FakeEngine):
+    """A build that writes the validation report the real engine writes (55 checks there, 3 here)."""
+
+    def build(self, fixture, out_dir, run_id):
+        res = super().build(fixture, out_dir, run_id)
+        (Path(res["run_dir"]) / "validation_report.json").write_text(json.dumps(
+            {"verdict": self.build_verdict, "checks": [{"pass": True}, {"pass": True}, {"pass": False}]}),
+            encoding="utf-8")
+        return res
+
+
+@pytest.mark.parametrize("verdict, status", [("PASS", "COMPLETED"), ("FAIL", "FAILED")])
+def test_each_turn_records_the_n_of_m_the_loop_counted(arb, engine_root, tmp_path, verdict, status):      # ELC-02
+    engine = ReportingEngine(engine_root, build_verdict=verdict)
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]), engine=engine)
+    rec = lp.run_session("s1", [BUILD])
+    assert rec["status"] == status                          # a failed build still says how many checks failed
+    assert rec["turns"][0]["verification"] == [
+        {"report": "validation_report.json", "verdict": verdict, "n": 2, "m": 3, "warnings": 0}]
+
+
+def test_a_manifest_outside_the_engine_runs_is_not_read(arb, engine_root, tmp_path):                       # ELC-02
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "validation_report.json").write_text(json.dumps({"verdict": "PASS", "checks": [{"pass": True}]}),
+                                                    encoding="utf-8")
+
+    class Elsewhere(FakeEngine):
+        def build(self, fixture, out_dir, run_id):
+            return {**super().build(fixture, out_dir, run_id), "manifest_path": str(outside / "run_manifest.json")}
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]),
+                 engine=Elsewhere(engine_root))
+    turn = lp.run_session("s1", [BUILD])["turns"][0]
+    assert turn["verification"] == [{"report": "validation_report.json", "verdict": None, "n": None, "m": None,
+                                     "warnings": None}]
