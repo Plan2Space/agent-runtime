@@ -43,6 +43,7 @@ class Source:
 def key(kind="render", **kw) -> EngineKey:
     args = {"kind": kind, "sketchup_version": "26.0.429", "vray_version": "7.0" if kind == "render" else "",
             "scene_class": "single-room", "resolution": "1600x900" if kind == "render" else "",
+            "render_device": "gpu_rtx" if kind == "render" else "", "preset": "noise0.02" if kind == "render" else "",
             "gpu_uuid": FAKE_UUID, "driver": "610.88"}
     args.update(kw)
     return EngineKey(**args)
@@ -64,7 +65,7 @@ class Machine:
         self.repo.mkdir()
         for name in ("fixture.json", "scene.skp"):
             (self.repo / name).write_text("{}", encoding="utf-8")
-        (self.repo / "spec.json").write_text(json.dumps({"engine": {"kind": "gpu_rtx"}}), encoding="utf-8")
+        (self.repo / "spec.json").write_text(json.dumps({"engine": {"kind": "gpu_rtx", "noise_threshold": 0.02}}), encoding="utf-8")
         self.python = tmp_path / "python.exe"
         self.python.write_bytes(b"")
         self.out = tmp_path / "out"
@@ -344,3 +345,9 @@ def test_only_newer_per_process_samples_are_asked_for(tmp_path):
     assert m.run()["verdict"] == "PROVEN"
     assert asked == sorted(asked) and asked[0] == 0 and asked[-1] > 0
 
+
+@pytest.mark.parametrize("change", [{"render_device": "gpu_cuda"}, {"render_device": "cpu"}, {"preset": "noise0.01"}])
+def test_a_key_for_another_device_or_preset_is_refused(tmp_path, change):
+    m = Machine(tmp_path)
+    out = m.run(key(**change))
+    assert out["status"] == "REFUSED" and "preset" in out["detail"] and m.commands == [], out

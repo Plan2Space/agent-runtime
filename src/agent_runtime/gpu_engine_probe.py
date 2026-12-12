@@ -9,6 +9,8 @@ the whole card's) for at least half of the time it ran, no process left behind. 
     python -m agent_runtime.gpu_engine_probe --keys keys.json --key-id <id> --ceiling-mib 9000 --gpu-arbiter-db <db>
         --engine-repo <checkout> --engine-python <python> --out-dir <dir>
 
+A render key says ``render_device`` "gpu_rtx" and ``preset`` "noise<threshold>" of the spec's engine.
+
 A job file (``workloads`` in keys.json; its paths are relative to the engine checkout): ``{"fixture": ...}`` for a
 build, ``{"render_spec": ..., "skp": ..., "only": ["scene_camera", ...]}`` for a render.
 One JSON line. Exit 0: PROVEN. 1: recorded with another verdict. 2: refused, nothing ran. 3: an error that left no
@@ -120,8 +122,13 @@ def _checks(key: EngineKey, job: dict, repo: Path, python: str, source, driver_v
         if not job.get("only"):
             raise Refused("a render job names its frames in 'only'")
         spec = json.loads((repo / job["render_spec"]).read_text(encoding="utf-8"))
-        if (spec.get("engine") or {}).get("kind") != "gpu_rtx":
+        engine = spec.get("engine") or {}
+        if engine.get("kind") != "gpu_rtx":
             raise Refused("the render spec is not engine gpu_rtx: a CPU render proves nothing about the GPU")
+        preset = f"noise{engine.get('noise_threshold')}"
+        if (key.render_device, key.preset) != ("gpu_rtx", preset):
+            raise Refused(f"the spec renders on gpu_rtx with preset {preset}, the key says {key.render_device} "
+                          f"{key.preset}")
     if (d := driver_version()) != key.driver:
         raise Refused(f"driver is {d}, the key says {key.driver}")
     if (uuid := source.read(clock_ns()).uuid) != key.gpu_uuid:
