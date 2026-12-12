@@ -35,6 +35,7 @@ escopo operacional: nenhuma sessão nova, fora da seleção e do roteamento. O r
 
 O construtor de `AgentIdentity` recusa agente aposentado, então quem remontasse a identidade de um payload antigo
 do Codex recebia `AgentRetired` ao **ler**. `AgentIdentity.from_recorded(payload)` remonta a identidade de um fato
-gravado aceitando qualquer nome de `AGENTS` (aposentados incluídos) e rejeitando nome desconhecido ou campo vazio.
+gravado aceitando qualquer nome de `AGENTS` (aposentados incluídos); payload que não é mapa, campo faltando, campo
+que não é texto ou vazio e nome desconhecido levantam `MalformedIdentity` (subclasse de `ValueError`).
 É só para leitura: `register_session` e `claim_task` checam de novo o agente e recusam a identidade remontada de
 um aposentado com `AgentRetired`, sem gravar nada.

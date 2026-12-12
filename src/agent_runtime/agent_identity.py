@@ -38,6 +38,10 @@ class AgentRetired(ValueError):
         super().__init__(f"agent {agent!r} is retired: {self.reason}")
 
 
+class MalformedIdentity(ValueError):
+    """A recorded identity payload that cannot be read back (wrong shape, type or agent name)."""
+
+
 @dataclass(frozen=True)
 class AgentIdentity:
     agent: str
@@ -55,14 +59,26 @@ class AgentIdentity:
         """Rebuild the identity a recorded fact carries, retired agents included.
 
         For reading history only: a retired agent's identity built here is still refused by
-        ``register_session`` and ``claim_task``. An unknown agent name is rejected as always.
+        ``register_session`` and ``claim_task``. A payload that is not a mapping, lacks a field, carries a
+        non-string or empty field, or names an unknown agent raises ``MalformedIdentity``.
         """
+        if not isinstance(payload, Mapping):
+            raise MalformedIdentity(f"identity payload must be a mapping, got {type(payload).__name__}")
+        missing = [k for k in _FIELDS if k not in payload]
+        if missing:
+            raise MalformedIdentity(f"identity payload lacks {missing}")
+        wrong = [k for k in _FIELDS if not isinstance(payload[k], str)]
+        if wrong:
+            raise MalformedIdentity(f"identity fields must be strings: {wrong}")
+        if payload["agent"] not in AGENTS:
+            raise MalformedIdentity(f"unknown agent {payload['agent']!r}; expected one of {sorted(AGENTS)}")
         who = object.__new__(cls)
         for k in _FIELDS:
             object.__setattr__(who, k, payload[k])
-        if who.agent not in AGENTS:
-            raise ValueError(f"unknown agent {who.agent!r}; expected one of {sorted(AGENTS)}")
-        who._require_fields()
+        try:
+            who._require_fields()
+        except ValueError as exc:
+            raise MalformedIdentity(str(exc)) from None
         return who
 
     def _require_fields(self) -> None:
