@@ -665,29 +665,66 @@ def test_a_camera_that_is_not_a_string_is_not_allowed(arb, engine_root, tmp_path
     assert rec["error"]["code"] == "CAMERA_NOT_ALLOWED"
 
 
-def test_an_engine_timeout_kills_the_whole_tree_and_returns_in_bounded_time(tmp_path):                  # M2
-    import sys
+class _Tree:
+    """An engine that spawns a grandchild sleeping 600 s. The kill is held back until the grandchild exists: under
+    load the timeout can fire before it is spawned, and ``taskkill /T`` cannot see a process that is not there yet.
+    Whatever survives the test (a failing run) is killed at teardown, by the PIDs this tree itself reported."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        import time
+
+        from agent_runtime.agents import tools
+        self.pidfile = tmp_path / "tree.pids"
+        self.code = ("import os,subprocess,sys,time;"
+                     "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)']);"
+                     f"open(r'{self.pidfile}.tmp','w').write(f'{{os.getpid()}} {{c.pid}}');"
+                     f"os.replace(r'{self.pidfile}.tmp',r'{self.pidfile}');time.sleep(600)")
+        self.kill_started = None
+        real = tools._kill_tree
+
+        def kill_once_the_tree_exists(proc):
+            deadline = time.monotonic() + 60
+            while not self.pidfile.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.kill_started = time.monotonic()
+            return real(proc)
+        monkeypatch.setattr(tools, "_kill_tree", kill_once_the_tree_exists)
+
+    def pids(self) -> list[int]:
+        return [int(x) for x in self.pidfile.read_text().split()] if self.pidfile.exists() else []
+
+    def cleanup(self) -> None:
+        import signal
+        for pid in self.pids():
+            try:
+                os.kill(pid, signal.SIGTERM)          # TerminateProcess on Windows
+            except OSError:
+                pass                                  # already gone
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    t = _Tree(tmp_path, monkeypatch)
+    yield t
+    t.cleanup()
+
+
+def test_an_engine_timeout_kills_the_whole_tree_and_returns_in_bounded_time(tmp_path, tree):               # M2
     import time
-    pidfile = tmp_path / "grandchild.pid"
-    code = ("import subprocess,sys,time;"
-            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)']);"
-            f"open(r'{pidfile}','w').write(str(c.pid));time.sleep(600)")
-    t0 = time.monotonic()
-    done = ltl.run_engine([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
-    assert time.monotonic() - t0 < 30.0                    # a grandchild holding the pipes cannot hang the lease
+    done = ltl.run_engine([sys.executable, "-c", tree.code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
+    assert time.monotonic() - tree.kill_started < 30.0     # a grandchild holding the pipes cannot hang the lease
     assert done.timed_out and not done.kill_failed          # the tree was confirmed dead, not just the child
+    assert len(tree.pids()) == 2                            # the grandchild did exist when the kill ran
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="tasklist is Windows-only")
-def test_the_grandchild_is_gone_after_an_engine_timeout(tmp_path):                                         # M2
-    pidfile = tmp_path / "grandchild.pid"
-    code = ("import subprocess,sys,time;"
-            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)']);"
-            f"open(r'{pidfile}','w').write(str(c.pid));time.sleep(600)")
-    ltl.run_engine([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
-    pid = int(pidfile.read_text())
-    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-    assert str(pid) not in out                                            # the grandchild (a SketchUp, say) is gone too
+def test_the_grandchild_is_gone_after_an_engine_timeout(tmp_path, tree):                                    # M2
+    done = ltl.run_engine([sys.executable, "-c", tree.code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
+    assert len(tree.pids()) == 2 and not done.kill_failed
+    for pid in tree.pids():                                 # what kill_failed=False claims, checked against the OS
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+                             check=False).stdout
+        assert str(pid) not in out                          # the grandchild (a SketchUp, say) is gone too
 
 
 def test_a_tree_that_could_not_be_killed_is_its_own_code_and_the_gpu_is_not_handed_on(arb, engine_root, tmp_path):
@@ -726,3 +763,28 @@ def test_the_cli_declares_no_proven_peak_unless_asked(tmp_path, monkeypatch, fla
                    "--model", MODEL, "--num-ctx", "8192", "--gpu-arbiter-db", "x", "--lease-ollama", "6000",
                    "--lease-build", "3000", "--lease-render", "9000", "--lease-basis", "estimate", *flag])
     assert rc == 0 and seen["leases"].peak_proven is proven
+
+
+def _cli(tmp_path, **over):
+    a = {"--session": "s1", "--prompt": "x", "--engine-root": str(tmp_path / "engine"), "--record-dir": str(tmp_path),
+         "--model": MODEL, "--num-ctx": "8192", "--gpu-arbiter-db": "x", "--lease-ollama": "6000",
+         "--lease-build": "3000", "--lease-render": "9000", "--lease-basis": "estimate"}
+    a.update({f"--{k.replace('_', '-')}": v for k, v in over.items()})
+    return [part for pair in a.items() for part in pair]
+
+
+@pytest.mark.parametrize("over, code", [
+    ({"ollama": "http://10.0.0.5:11434"}, "NON_LOOPBACK_ENDPOINT"),
+    ({"ollama": "http://127.0.0.1:notaport"}, "NON_LOOPBACK_ENDPOINT"),
+    ({"model": "qwen3:cloud"}, "CLOUD_MODEL_REFUSED"),
+    ({"model": "llama3.1"}, "INVALID_CONFIGURATION"),
+    ({"lease_ollama": "-1"}, "INVALID_CONFIGURATION"),
+    ({"session": "../x"}, "INVALID_CONFIGURATION"),
+    ({}, "INVALID_CONFIGURATION"),                              # the engine root has none of the default fixtures
+])
+def test_a_refusal_at_construction_is_json_and_exit_2_never_a_traceback(tmp_path, monkeypatch, capsys, over, code):
+    monkeypatch.setattr("agent_runtime.local_gate.open_arbiter",
+                        lambda db: (GpuArbiter(tmp_path / "g.sqlite", Source(), monitor_required=False), ""))
+    rc = ltl.main(_cli(tmp_path, **over))
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2 and out["status"] == "FAILED" and out["error"]["code"] == code and out["error"]["message"]

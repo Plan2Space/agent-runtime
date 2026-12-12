@@ -601,11 +601,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arbiter is None:
         print(json.dumps({"status": "FAILED", "error": {"code": "GPU_ARBITER_UNAVAILABLE", "message": why}}))
         return 2
-    loop = LocalToolLoop(
-        arbiter=arbiter, ollama=OllamaHttp(a.ollama), engine=EngineCli(a.engine_root, python=a.engine_python),
-        engine_root=a.engine_root, model=a.model, num_ctx=a.num_ctx, fixtures=DEFAULT_FIXTURES,
-        leases=LeasePlan(a.lease_ollama, a.lease_build, a.lease_render, a.lease_basis, peak_proven=a.peak_proven),
-        record_dir=a.record_dir, owner=f"local-tool-loop:{a.session}", tools_sha256=a.tools_sha256)
+    try:                                   # a refusal before the session starts is an answer, never a traceback
+        if not _ID.match(a.session):
+            raise ValueError(f"session id outside [A-Za-z0-9._-]{{1,80}}: {a.session!r}")
+        loop = LocalToolLoop(
+            arbiter=arbiter, ollama=OllamaHttp(a.ollama), engine=EngineCli(a.engine_root, python=a.engine_python),
+            engine_root=a.engine_root, model=a.model, num_ctx=a.num_ctx, fixtures=DEFAULT_FIXTURES,
+            leases=LeasePlan(a.lease_ollama, a.lease_build, a.lease_render, a.lease_basis, peak_proven=a.peak_proven),
+            record_dir=a.record_dir, owner=f"local-tool-loop:{a.session}", tools_sha256=a.tools_sha256)
+    except (LocalOnlyError, ValueError, OSError) as exc:
+        error = ({"code": exc.code, "message": exc.message} if isinstance(exc, LocalOnlyError)
+                 else {"code": "INVALID_CONFIGURATION", "message": f"{exc.__class__.__name__}: {exc}"})
+        print(json.dumps({"status": "FAILED", "error": error}))
+        return 2
     rec = loop.run_session(a.session, a.prompt)
     print(json.dumps({"status": rec["status"], "error": rec["error"],
                       "record": str(a.record_dir / a.session / "outcome.json")}))
