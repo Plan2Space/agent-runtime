@@ -24,19 +24,6 @@ class WallSource:
         return make_sample(now_ns, self.temp, uuid=FAKE_UUID, used_mib=4000.0)
 
 
-@pytest.fixture
-def arb(tmp_path):
-    src = WallSource()
-    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False, hold_settle_s=0.0), src
-
-
-def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):
-    a, _ = arb
-    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
-        assert slot.still_valid() and a.status()["lease"]["owner"] == "me"
-    assert a.status()["lease"] is None and slot.released.released
-
-
 class StepClock:
     """Arbiter clock that only moves when the test moves it: lease expiry no longer depends on CPU load (#102)."""
 
@@ -45,6 +32,27 @@ class StepClock:
 
     def __call__(self):
         return self.ns
+
+
+@pytest.fixture
+def clock():
+    return StepClock()
+
+
+@pytest.fixture
+def arb(tmp_path, clock):
+    """Arbiter time stands still unless the test moves ``clock``: a starved heartbeat thread cannot expire the lease
+    behind the test's back (#122). Tests about expiry move the clock themselves."""
+    src = WallSource()
+    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False, hold_settle_s=0.0,
+                      clock_ns=clock), src
+
+
+def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):
+    a, _ = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        assert slot.still_valid() and a.status()["lease"]["owner"] == "me"
+    assert a.status()["lease"] is None and slot.released.released
 
 
 def _expires(db):
@@ -124,14 +132,15 @@ def test_a_heartbeat_that_cannot_reach_the_arbiter_is_not_silent(arb):
         a.heartbeat = locked
         assert wait_for(lambda: slot.heartbeat_errors >= 2)
         assert not slot.lost                                # inside the lease: still hopeful, but counted
-        assert wait_for(lambda: slot.lost, seconds=3.0)     # past the lease: told to stop
+        assert wait_for(lambda: slot.lost)                  # past the lease: told to stop
         assert not slot.still_valid()
 
 
-def test_the_renewed_lease_is_the_one_the_work_holds(arb):
+def test_the_renewed_lease_is_the_one_the_work_holds(arb, clock):
     a, _ = arb
     with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
         first = slot.lease.expires_ns
+        clock.ns += 100_000_000                            # arbiter time moves; the next heartbeat renews from there
         assert wait_for(lambda: slot.lease.expires_ns > first)
 
 
@@ -154,7 +163,7 @@ def test_a_heartbeat_slower_than_a_third_of_the_lease_is_refused(arb):
             pass
 
 
-def wait_for(predicate, seconds=3.0):
+def wait_for(predicate, seconds=30.0):                 # hang guard, not a performance claim (#122)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if predicate():
@@ -198,3 +207,36 @@ def test_bad_heartbeat_interval_is_rejected(arb):
         with gpu_slot(arb[0], "me", "x", 1.0, heartbeat_s=0):
             pass
     assert os.getpid() > 0
+
+
+# ---- #122: CPU load must not decide these tests ------------------------------------------------------------------
+
+def _starve(obj, name, seconds):
+    """Load, made deterministic: the background thread that calls ``obj.name`` gets no CPU for ``seconds`` of real
+    time (each call blocks until the pause is over), as when the machine runs several gates at once."""
+    real, gate = getattr(obj, name), threading.Event()
+
+    def blocked(*args, **kwargs):
+        gate.wait()
+        return real(*args, **kwargs)
+
+    setattr(obj, name, blocked)
+    time.sleep(seconds)
+    gate.set()
+    setattr(obj, name, real)
+
+
+def test_a_starved_heartbeat_does_not_cost_the_lease_inside_the_slot(arb):
+    a, _ = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        _starve(a, "heartbeat", 0.9)                       # longer than the 0.6 s lease, in real time
+        assert slot.still_valid() and a.status()["lease"]["owner"] == "me"
+
+
+def test_a_starved_heartbeat_does_not_turn_overheating_advice_into_a_lost_lease(arb):
+    a, src = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        _starve(a, "heartbeat", 0.9)
+        src.temp = 83.0
+        advice = slot.advice()
+        assert advice.lease_valid and advice.request_stop and advice.request_reduce
