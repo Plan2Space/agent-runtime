@@ -41,6 +41,9 @@ orquestrador aqui: `routing.py` fica entre o `claim` (job) e o `AgentAdapter` (e
 
 ## Codex, provas do executor local e linha de base (2026-11-27)
 
+> **2026-12-11: Codex aposentado** ([ADR 0005](adr/0005-codex-retired.md)). Sessão ou claim novo do Codex recusa
+> com `AgentRetired`; os fatos que ele gravou continuam legíveis. O item abaixo descreve o estado de 2026-11-27.
+
 - **Codex = Claude Code** (`agent_identity.py`): mesma identidade `{agent, session_id, frente, worktree,
   task_id}`, mesmos fatos `AGENT_SESSION_REGISTERED` / `TASK_OWNERSHIP_CLAIMED` / `TASK_OWNERSHIP_RELEASED`
   (`aggregate_type="agent_task"`), um dono por tarefa qualquer que seja o agente. Não há caminho próprio do Codex.

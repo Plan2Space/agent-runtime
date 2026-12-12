@@ -1,13 +1,18 @@
-"""Local-executor capability proofs + failure records in routing, Codex/Claude identity under one ownership,
+"""Local-executor capability proofs + failure records in routing, agent identity under one ownership (Codex retired),
 and the measured cloud-token baseline."""
 import json
 
 import pytest
 
 from agent_runtime.agent_identity import (
+    ACTIVE_AGENTS,
+    AGENTS,
+    RETIRED_AGENTS,
     AgentIdentity,
+    AgentRetired,
     OwnershipConflict,
     claim_task,
+    current_owner,
     register_session,
 )
 from agent_runtime.event_store import EventStore
@@ -79,7 +84,7 @@ def test_recurring_failures_demote_a_proven_local(tmp_path):
     assert d.chosen.executor_id == "b" and d.rejected["a"] == "RECURRING_FAILURE"
 
 
-# -- one governance for Claude Code and Codex ----------------------------------------------------
+# -- one governance; Codex retired (ADR 0005) ----------------------------------------------------
 @pytest.fixture
 def store(tmp_path):
     return EventStore(tmp_path / "e.db", clock=lambda: 1.0)
@@ -90,27 +95,63 @@ def ident(agent, session="s1", task="P2S-E-1"):
                          task_id=task)
 
 
-@pytest.mark.parametrize("agent", ["claude-code", "codex"])
-def test_both_agents_register_with_the_same_identity_shape(store, agent):
-    register_session(store, ident(agent))
+def legacy_codex_fact(store, event_type, session="s2", task="P2S-E-1"):
+    """A fact exactly as a Codex session recorded it before the retirement (same shape, producer codex)."""
+    payload = {"agent": "codex", "session_id": session, "frente": "E", "worktree": "/work/wt-x", "task_id": task}
+    verb = {"AGENT_SESSION_REGISTERED": f"agent:codex:{session}:registered",
+            "TASK_OWNERSHIP_CLAIMED": f"agent:{task}:codex:{session}:claimed"}[event_type]
+    store.publish(event_type, verb, task, payload, aggregate_type="agent_task", producer="codex")
+    return payload
+
+
+def test_an_active_agent_registers_with_the_identity_shape(store):
+    register_session(store, ident("claude-code"))
     ev = [e for e in store.events() if e["event_type"] == "AGENT_SESSION_REGISTERED"]
-    assert json.loads(ev[0]["payload"])["agent"] == agent
+    assert json.loads(ev[0]["payload"])["agent"] == "claude-code"
+
+
+def test_codex_is_retired_not_active_and_still_a_known_name():
+    assert "codex" not in ACTIVE_AGENTS and "codex" in RETIRED_AGENTS and "codex" in AGENTS
+    assert ACTIVE_AGENTS == {"claude-code"}
+
+
+@pytest.mark.parametrize("start", [register_session, claim_task])
+def test_a_new_codex_session_or_claim_is_refused_with_the_reason(store, start):
+    with pytest.raises(AgentRetired) as exc:
+        start(store, ident("codex", "s2"))
+    assert exc.value.agent == "codex" and "retired" in str(exc.value) and "ADR 0005" in exc.value.reason
+    assert store.events() == []                                          # refused before anything is recorded
+
+
+def test_retired_is_a_value_error_so_old_callers_still_fail_closed():
+    with pytest.raises(ValueError):
+        ident("codex")
 
 
 def test_unknown_agent_is_rejected():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc:
         ident("gemini")
+    assert not isinstance(exc.value, AgentRetired)
 
 
-def test_task_owned_by_claude_cannot_be_claimed_by_codex(store):
-    claim_task(store, ident("claude-code", "s1"))
-    with pytest.raises(OwnershipConflict):
-        claim_task(store, ident("codex", "s2"))
+def test_old_codex_facts_still_read_back_unchanged(store):
+    reg = legacy_codex_fact(store, "AGENT_SESSION_REGISTERED")
+    claim = legacy_codex_fact(store, "TASK_OWNERSHIP_CLAIMED")
+    evs = {e["event_type"]: e for e in store.events(job_id="P2S-E-1")}
+    assert json.loads(evs["AGENT_SESSION_REGISTERED"]["payload"]) == reg
+    assert evs["TASK_OWNERSHIP_CLAIMED"]["producer"] == "codex"
+    assert current_owner(store, "P2S-E-1") == claim
+
+
+def test_a_task_an_old_codex_session_owns_keeps_its_single_owner(store):
+    legacy_codex_fact(store, "TASK_OWNERSHIP_CLAIMED")
+    with pytest.raises(OwnershipConflict, match="codex:s2"):
+        claim_task(store, ident("claude-code", "s1"))
 
 
 def test_reclaim_by_the_same_session_is_idempotent(store):
-    claim_task(store, ident("codex", "s2"))
-    claim_task(store, ident("codex", "s2"))
+    claim_task(store, ident("claude-code", "s2"))
+    claim_task(store, ident("claude-code", "s2"))
     assert len([e for e in store.events() if e["event_type"] == "TASK_OWNERSHIP_CLAIMED"]) == 1
 
 
