@@ -10,6 +10,8 @@ import pytest
 
 from agent_runtime import local_gate as lg
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 SHA = "a" * 40
 
 

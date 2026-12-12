@@ -13,6 +13,8 @@ from agent_runtime.gpu.telemetry import NS_PER_S
 OLD_BOOT, NEW_BOOT = 10_000, 90_000          # wall-clock seconds of each boot, far beyond the tolerance
 SETTLE_S = 20.0
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 
 class Clock:
     def __init__(self, seconds):
