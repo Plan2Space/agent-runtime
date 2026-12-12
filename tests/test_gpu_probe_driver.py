@@ -1,6 +1,7 @@
 """The driver of a GPU-R17 peak probe: fake Ollama, fake telemetry, fake clock. Nothing here touches a GPU."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import threading
@@ -22,8 +23,10 @@ BYTES = json.dumps(WORKLOAD, sort_keys=True).encode()
 BASE, LOADED = 2300.0, 8000.0
 
 
-def load_lines(ctx=8192, batch=1024, seq=1, flash="enabled", type_k="f16"):
+def load_lines(ctx=8192, batch=1024, seq=1, flash="enabled", type_k="f16", layers="33/33"):
+    offload = f"load_tensors: offloaded {layers} layers to GPU\n" if layers else ""
     return ('level=INFO source=llama_server.go msg="starting llama-server" cmd="x --flash-attn auto"\n'
+            f"{offload}"
             f"llama_context: n_seq_max             = {seq}\n"
             f"llama_context: n_ctx                 = {ctx}\n"
             f"llama_context: n_batch               = {batch}\n"
@@ -58,7 +61,8 @@ class Source:
 class Ollama:
     """Loads into the fake GPU on chat and writes the load lines; unload gives the memory back."""
 
-    def __init__(self, src, log, *, lines=None, peak=LOADED, error=None):
+    def __init__(self, src, log, *, lines=None, peak=LOADED, error=None, size=5000, size_vram=5000):
+        self.size, self.size_vram = size, size_vram
         self.src, self.log, self.peak, self.error = src, log, peak, error
         self.lines = load_lines() if lines is None else lines
         self.loaded, self.calls, self.release = False, [], threading.Event()
@@ -70,7 +74,8 @@ class Ollama:
         return [{"name": MODEL, "digest": DIGEST}]
 
     def ps(self):
-        return [{"name": MODEL, "digest": DIGEST, "context_length": 8192}] if self.loaded else []
+        return [{"name": MODEL, "digest": DIGEST, "context_length": 8192, "size": self.size,
+                 "size_vram": self.size_vram}] if self.loaded else []
 
     def chat(self, payload):
         self.calls.append(("chat", payload))
@@ -227,3 +232,195 @@ def test_the_cli_refuses_an_endpoint_that_is_not_loopback(tmp_path, capsys):
     rc = gpu_probe.main(["--keys", str(tmp_path / "k.json"), "--key-id", "x", "--ceiling-mib", "9000",
                          "--gpu-arbiter-db", "x", "--ollama", "http://example.invalid:11434"])
     assert rc == 2 and "loopback" in json.loads(capsys.readouterr().out)["detail"]
+
+
+# ----------------------------------------------------------------------------------- review of #130
+@pytest.mark.parametrize("ollama_kw, word", [
+    ({"size_vram": 0, "lines": load_lines(layers="0/33"), "peak": BASE + 3}, "size_vram 0"),
+    ({"size_vram": 2500}, "size_vram 2500"),
+    ({"size": 0, "size_vram": 0}, "size_vram 0"),
+    ({"lines": load_lines(layers="11/33")}, "11 of 33"),
+    ({"lines": load_lines(layers="")}, "not reported"),
+])
+def test_a_load_that_is_not_entirely_on_the_gpu_is_never_proven(world, ollama_kw, word):
+    arb, src, _, log = world
+    approve(arb)
+    out = run(world, Ollama(src, log, **ollama_kw))
+    assert out["verdict"] == "INVALID" and word in out["detail"], out
+    assert [r["verdict"] for r in arb.peak_records(key())] == ["INVALID"]
+
+
+def test_an_error_after_the_load_is_recorded_not_refused(world):
+    arb, src, _, log = world
+    approve(arb)
+    ollama = Ollama(src, log)
+    real, calls = ollama.ps, []
+
+    def ps():
+        calls.append(1)
+        if ollama.loaded:
+            raise ConnectionError("ollama went away")
+        return real()
+    ollama.ps = ps
+    out = run(world, ollama)
+    assert out["status"] == "RECORDED" and out["verdict"] == "FAILED" and "went away" in out["detail"], out
+    assert [r["verdict"] for r in arb.peak_records(key())] == ["FAILED"] and not ollama.loaded
+
+
+def test_a_cancel_that_came_too_early_is_followed_by_another_unload(world):
+    arb, src, _, log = world
+    approve(arb)
+    ollama = Ollama(src, log, peak=BASE + 9500.0)
+    real_join_order = []
+    real_chat = ollama.chat
+
+    def chat(payload):
+        answer = real_chat(payload)
+        src.used, ollama.loaded = BASE + 9500.0, True                  # the request loads after the cancel
+        real_join_order.append("late load")
+        return answer
+    ollama.chat = chat
+    run(world, ollama)
+    assert real_join_order and not ollama.loaded and ollama.calls[-1][0] == "unload"
+
+
+def test_a_cancelled_client_sends_no_chat():
+    client = gpu_probe.Ollama("http://127.0.0.1:1")
+    client.cancel()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        client.chat({})
+
+
+def test_a_stalled_sampler_is_stopped_by_the_watchdog(world):
+    arb, src, clock, log = world
+    approve(arb)
+    ollama = Ollama(src, log)
+    real, seen = ollama.ps, []
+
+    def ps():
+        if ollama.loaded and not seen:
+            clock.ns += 10 * NS_PER_S
+            time.sleep(1.2)                                              # the sampler is stuck here
+            seen.append([n for n, _ in ollama.calls])
+        return real()
+    ollama.ps = ps
+    out = run(world, ollama)
+    assert "cancel" in seen[0] and out["verdict"] == "ABORTED_TELEMETRY", out
+
+
+def test_the_arbiter_advice_stops_the_probe(world, monkeypatch):
+    arb, src, _, log = world
+    approve(arb)
+    real = arb.advise
+    monkeypatch.setattr(arb, "advise",
+                        lambda lease: dataclasses.replace(real(lease), request_stop=True, detail="yield"))
+    ollama = Ollama(src, log)
+    out = run(world, ollama)
+    assert out["verdict"] == "ABORTED_THERMAL" and "yield" in out["detail"] and not ollama.loaded, out
+
+
+def test_the_post_baseline_waits_for_the_memory_to_come_back(world):
+    arb, src, clock, log = world
+    approve(arb)
+    ollama = Ollama(src, log)
+    pending = []
+
+    def unload(model):
+        ollama.calls.append(("unload", model))
+        ollama.loaded = False
+        if not pending:
+            pending.append(8)
+        return True
+    ollama.unload = unload
+
+    def sleep(seconds):
+        clock.ns += int(seconds * NS_PER_S)
+        time.sleep(0.002)
+        if ollama.loaded:
+            pending_load.append(1)
+            if len(pending_load) >= 14:
+                ollama.release.set()
+        elif pending:
+            pending[0] -= 1
+            if pending[0] <= 0:
+                src.used = BASE
+    pending_load: list = []
+    out = run(world, ollama, sleep=sleep)
+    assert out["verdict"] == "PROVEN", out
+
+
+@pytest.mark.parametrize("change", [{"tools": [{"type": "function"}]}, {"images": ["x"]}])
+def test_the_conversa_workload_takes_no_tools_and_no_images(world, change):
+    workload = {**WORKLOAD, **change}
+    raw = json.dumps(workload, sort_keys=True).encode()
+    k = key(workload_sha256=hashlib.sha256(raw).hexdigest())
+    approve(world[0], k)
+    ollama = Ollama(world[1], world[3])
+    out = run(world, ollama, k, workload=workload, workload_bytes=raw)
+    assert out["status"] == "REFUSED" and "no tools" in out["detail"] and ollama.calls == []
+
+
+def test_a_model_loaded_while_the_lease_was_granted_stops_the_probe(world):
+    approve(world[0])
+    ollama = Ollama(world[1], world[3])
+    answers = [[], [{"name": "other"}]]
+    ollama.ps = lambda: answers.pop(0) if answers else []
+    out = run(world, ollama)
+    assert out["status"] == "REFUSED" and "while the lease" in out["detail"] and ollama.calls == []
+
+
+def test_the_workload_think_flag_is_sent(world):
+    workload = {**WORKLOAD, "think": False}
+    raw = json.dumps(workload, sort_keys=True).encode()
+    k = key(workload_sha256=hashlib.sha256(raw).hexdigest())
+    approve(world[0], k)
+    ollama = Ollama(world[1], world[3])
+    run(world, ollama, k, workload=workload, workload_bytes=raw)
+    assert ollama.calls[0][1]["think"] is False
+
+
+@pytest.mark.parametrize("error", ["llama runner: failed to allocate buffer", "cudaMalloc failed",
+                                   "unable to allocate CUDA0 buffer"])
+def test_allocation_errors_are_out_of_memory(world, error):
+    arb, src, _, log = world
+    approve(arb)
+    assert run(world, Ollama(src, log, error=error))["verdict"] == "OOM"
+
+
+def test_an_unexpected_error_exits_3_never_1(tmp_path, capsys, monkeypatch):
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps({"keys": [{"key_id": key().id(), "workload": "conversa", "key": dataclasses.asdict(key())}]}),
+                    encoding="utf-8")                                  # no "workloads": a KeyError
+    rc = gpu_probe.main(["--keys", str(keys), "--key-id", key().id(), "--ceiling-mib", "9000",
+                         "--gpu-arbiter-db", "x"])
+    assert rc == 3 and json.loads(capsys.readouterr().out)["status"] == "ERROR"
+
+
+def test_the_unload_is_waited_for_even_when_the_memory_already_looks_free(world):
+    arb, src, clock, log = world
+    approve(arb)
+    ollama = Ollama(src, log)
+    pending: list = []
+
+    def unload(model):
+        ollama.calls.append(("unload", model))
+        src.used = BASE                                        # the memory reading drops first
+        if not pending:
+            pending.append(6)
+        return True
+    ollama.unload = unload
+
+    def sleep(seconds):
+        clock.ns += int(seconds * NS_PER_S)
+        time.sleep(0.002)
+        if pending:
+            pending[0] -= 1
+            if pending[0] <= 0:
+                ollama.loaded = False                          # /api/ps empties a few ticks later
+        elif ollama.loaded:
+            load.append(1)
+            if len(load) >= 14:
+                ollama.release.set()
+    load: list = []
+    out = run(world, ollama, sleep=sleep)
+    assert out["verdict"] == "PROVEN", out

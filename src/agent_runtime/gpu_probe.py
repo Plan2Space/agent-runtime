@@ -2,12 +2,14 @@
 
 The driver only executes and measures. The key (and its named approval) comes from outside: without an approval the
 arbiter refuses and nothing is loaded. Before the lease it refuses a key that cannot match this machine (workload hash,
-model digest, Ollama version, driver, a model already loaded). After the load it compares what Ollama's server.log says
-was really loaded with the key, and records INVALID when they differ; it never changes Ollama's settings to match.
+model digest, Ollama version, driver, a model already loaded). A load that was not entirely on the GPU (/api/ps
+``size_vram`` below ``size``, or layers not all offloaded) or that differs from the key in Ollama's server.log is
+recorded INVALID; Ollama's settings are never changed to match. Once the lease is granted, a failure is RECORDED.
 
     python -m agent_runtime.gpu_probe --keys keys.json --key-id <id> --ceiling-mib 9000 --gpu-arbiter-db <db>
 
-One JSON line. Exit 0: PROVEN. 1: recorded with another verdict. 2: refused, nothing was loaded."""
+One JSON line. Exit 0: PROVEN. 1: recorded with another verdict. 2: refused, nothing was loaded. 3: an error that left
+no record (check /api/ps)."""
 from __future__ import annotations
 
 import argparse
@@ -33,6 +35,8 @@ OWNER, WORKLOAD_NAME = "gpu-probe", "conversa"
 TICK_S = 0.5
 SETTLE_S = 60.0                 # how long the unload may take to give the memory back before the post baseline
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate|unable to allocate|cudamalloc|allocation[^\n]{0,40}failed",
+                           re.IGNORECASE)
 
 
 class Refused(Exception):
@@ -48,11 +52,14 @@ class Ollama:
             raise Refused(f"Ollama must be a loopback http endpoint, not {url!r}")
         self.host, self.port, self.timeout = parts.hostname, parts.port or 11434, timeout_s
         self._chat: http.client.HTTPConnection | None = None
+        self._cancelled = False
 
     def _call(self, method: str, path: str, body: dict | None = None, *, chat: bool = False) -> dict:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout if chat else 30.0)
         if chat:
             self._chat = conn
+            if self._cancelled:             # cancelled before the request left: it must not load anything
+                raise RuntimeError("cancelled")
         try:
             conn.request(method, path, body=None if body is None else json.dumps(body).encode("utf-8"),
                          headers={"Content-Type": "application/json"} if body else {})
@@ -77,6 +84,7 @@ class Ollama:
         return self._call("POST", "/api/chat", payload, chat=True)
 
     def cancel(self) -> bool:
+        self._cancelled = True
         conn = self._chat
         if conn is not None and conn.sock is not None:
             conn.sock.shutdown(socket.SHUT_RDWR)
@@ -101,6 +109,8 @@ def loaded_config(text: str) -> tuple[int, dict]:
                            ("num_batch", r"llama_context: n_batch\s+= (\d+)"), ("kv_cache_type", r"\bK \((\w+)\)")):
         if m := re.search(pattern, last):
             seen[field] = m.group(1) if field == "kv_cache_type" else int(m.group(1))
+    if m := re.search(r"offloaded (\d+)/(\d+) layers to GPU", last):
+        seen["layers"] = (int(m.group(1)), int(m.group(2)))
     # "flash_attn = auto" says nothing: the effective choice is the resolve line
     if m := re.search(r"Flash Attention (enabled|disabled)|flash_attn\s+= (enabled|disabled)", last):
         seen["flash_attn"] = (m.group(1) or m.group(2)) == "enabled"
@@ -114,10 +124,13 @@ def _mismatch(key: ProbeKey, text: str) -> str:
     wrong = [f"{f}: key {getattr(key, f)}, loaded {seen.get(f, 'not reported')}"
              for f in ("num_parallel", "num_ctx", "num_batch", "kv_cache_type", "flash_attn")
              if seen.get(f) != getattr(key, f)]
+    done, total = seen.get("layers", (0, 0))
+    if not total or done != total:
+        wrong.append(f"layers on the GPU: {f'{done} of {total}' if total else 'not reported'}")
     return "; ".join(wrong)
 
 
-def _preflight(ollama, key: ProbeKey, workload: dict, workload_bytes: bytes, server_log: Path,
+def _checks(ollama, key: ProbeKey, workload: dict, workload_bytes: bytes, server_log: Path,
                driver_version: Callable[[], str]) -> None:
     if workload.get("name") != WORKLOAD_NAME or workload.get("api") != "/api/chat" or workload.get("tools") \
             or workload.get("images"):
@@ -136,6 +149,15 @@ def _preflight(ollama, key: ProbeKey, workload: dict, workload_bytes: bytes, ser
         raise Refused(f"a model is already loaded ({', '.join(map(str, loaded))}): the probe needs the GPU idle")
 
 
+def _preflight(*args) -> None:
+    try:
+        _checks(*args)
+    except Refused:
+        raise
+    except Exception as exc:                                                   # noqa: BLE001 - nothing was loaded
+        raise Refused(f"could not check this machine: {type(exc).__name__}: {exc}") from exc
+
+
 def run_probe(arbiter, source, ollama, key: ProbeKey, *, workload: dict, workload_bytes: bytes, ceiling_mib: float,
               server_log: Path, max_s: float = MAX_PROBE_S, driver_version: Callable[[], str] = nvidia_driver,
               clock_ns: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
@@ -145,6 +167,8 @@ def run_probe(arbiter, source, ollama, key: ProbeKey, *, workload: dict, workloa
         _preflight(ollama, key, workload, workload_bytes, server_log, driver_version)
         with gpu_slot(arbiter, OWNER, f"peak-probe:{WORKLOAD_NAME}", ceiling_mib, peak_probe=key,
                       heartbeat_s=arbiter.lease_seconds / 3) as slot:
+            if ollama.ps():                         # something may have loaded while the lease was being granted
+                raise Refused("a model was loaded while the lease was being granted: nothing was measured")
             offset = Path(server_log).stat().st_size
             record = _measure(slot, source, ollama, key, workload, ceiling_mib, max_s, clock_ns, sleep)
             if record.load_confirmed:
@@ -153,7 +177,7 @@ def run_probe(arbiter, source, ollama, key: ProbeKey, *, workload: dict, workloa
                     wrong = _mismatch(key, f.read().decode("utf-8", errors="replace"))
                 if wrong:
                     record = dataclasses.replace(record, verdict=Verdict.INVALID,
-                                                 detail=f"loaded config differs from the key: {wrong}")
+                                                 detail=f"loaded config differs from the key: {wrong}; {record.detail}")
             arbiter.record_peak(slot.lease, record, run_id=run_id)
     except (Refused, GpuRefused) as exc:
         return {**out, "detail": str(exc)}
@@ -175,6 +199,8 @@ def _measure(slot, source, ollama, key, workload, ceiling_mib, max_s, clock_ns, 
         return meter.finish()
     payload = {"model": key.model, "messages": workload["messages"], "stream": False, "keep_alive": "5m",
                "options": {**workload.get("options", {}), "num_ctx": key.num_ctx}}
+    if "think" in workload:
+        payload["think"] = workload["think"]
     result: dict = {}
 
     def load() -> None:
@@ -191,45 +217,75 @@ def _measure(slot, source, ollama, key, workload, ceiling_mib, max_s, clock_ns, 
 
     worker = threading.Thread(target=load, name="peak-probe-chat", daemon=True)
     watcher = threading.Thread(target=watch, name="peak-probe-watchdog", daemon=True)
-    confirmed, samples, clean = False, 0, False
+    resident: dict | None = None
+    samples, clean, failure = 0, False, None
     try:
-        worker.start()
-        watcher.start()
-        while not meter.aborted:
-            if not confirmed:
-                entry = [m for m in ollama.ps() if m.get("name") == key.model and m.get("context_length")]
-                if entry:
-                    confirmed = meter.confirm_loaded(entry)
-            if not meter.observe():
-                break
-            samples += 1
-            if not worker.is_alive():
-                if "error" in result or not confirmed or samples >= MIN_LOAD_SAMPLES:
+        try:
+            worker.start()
+            watcher.start()
+            while not meter.aborted:
+                if resident is None:
+                    entry = [m for m in ollama.ps() if m.get("name") == key.model and m.get("context_length")]
+                    if entry and meter.confirm_loaded(entry):
+                        resident = entry[0]
+                if not meter.observe():
                     break
-            sleep(TICK_S)
-        if "out of memory" in result.get("error", "").lower():
-            meter.oom(result["error"])
-        elif not confirmed and not meter.aborted:
-            meter.confirm_loaded([])
-        elif "answer" in result:
-            meter.workload_done()
+                samples += 1
+                if not worker.is_alive():
+                    if "error" in result or resident is None or samples >= MIN_LOAD_SAMPLES:
+                        break
+                sleep(TICK_S)
+            if OUT_OF_MEMORY.search(result.get("error", "")):
+                meter.oom(result["error"])
+            elif resident is None and not meter.aborted:
+                meter.confirm_loaded([])
+            elif "answer" in result:
+                meter.workload_done()
+        except Exception as exc:                                               # noqa: BLE001 - recorded, not lost
+            failure = f"{type(exc).__name__}: {exc}"
+            _quietly(ollama.cancel)
         meter.stop()
         clean = True
     finally:
         done.set()
-        if not clean:                        # an interruption or an unexpected error: never leave the model loading
-            ollama.cancel()
-            ollama.unload(key.model)
+        if not clean:                        # an interruption: never leave the model loading
+            _quietly(ollama.cancel)
         worker.join(timeout=30)
+        _quietly(ollama.unload, key.model)   # a cancel that came before the connection did not stop the load
+    loaded = True
     for _ in range(int(SETTLE_S / TICK_S)):
-        used = source.read(clock_ns()).vram_used_mib
-        if not ollama.ps() and used is not None and base is not None and used <= base + RECOVERY_TOLERANCE_MIB:
+        try:
+            loaded = bool(ollama.ps())
+            used = source.read(clock_ns()).vram_used_mib
+        except Exception as exc:                                               # noqa: BLE001
+            failure, used = failure or f"{type(exc).__name__}: {exc}", None
+        if not loaded and used is not None and base is not None and used <= base + RECOVERY_TOLERANCE_MIB:
             break
         sleep(TICK_S)
     for _ in range(BASE_SAMPLES):
         meter.observe_post()
         sleep(TICK_S)
-    return meter.finish()
+    record = meter.finish()
+    if loaded:
+        failure = failure or "the model is still loaded after the unload"
+    if worker.is_alive():
+        failure = failure or "the chat did not stop"
+    if failure and record.verdict in (Verdict.PROVEN, Verdict.FAILED):
+        record = dataclasses.replace(record, verdict=Verdict.FAILED, detail=failure)
+    if resident is not None:
+        size, vram = resident.get("size"), resident.get("size_vram")
+        if not (isinstance(size, int) and isinstance(vram, int) and vram >= size > 0):
+            record = dataclasses.replace(record, verdict=Verdict.INVALID,
+                                         detail=f"not entirely on the GPU: size_vram {vram} of size {size}")
+    return record
+
+
+def _quietly(fn, *args) -> None:
+    """A stop that fails is seen afterwards, in /api/ps; it must not hide the measurement."""
+    try:
+        fn(*args)
+    except Exception:                                                          # noqa: BLE001
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -245,7 +301,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         ollama = Ollama(a.ollama)
-        doc = json.loads(a.keys.read_text(encoding="utf-8"))
+        try:
+            doc = json.loads(a.keys.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Refused(f"cannot read {a.keys}: {exc}") from exc
         entry = next((k for k in doc["keys"] if k["key_id"] == a.key_id), None)
         if entry is None:
             raise Refused(f"no key {a.key_id} in {a.keys}")
@@ -261,11 +320,13 @@ def main(argv: list[str] | None = None) -> int:
         out = run_probe(arbiter, NvmlSource(), ollama, key, workload=json.loads(raw), workload_bytes=raw,
                         ceiling_mib=a.ceiling_mib, server_log=a.server_log, max_s=a.max_s,
                         run_id=f"probe-{int(time.time_ns() // NS_PER_S)}")
-    except (Refused, OSError, KeyError, ValueError, RuntimeError) as exc:
-        out = {"status": "REFUSED", "detail": f"{type(exc).__name__}: {exc}"}
+    except Refused as exc:
+        out = {"status": "REFUSED", "detail": str(exc)}
+    except Exception as exc:                                                   # noqa: BLE001 - never exit 1 by accident
+        out = {"status": "ERROR", "detail": f"{type(exc).__name__}: {exc}"}
     print(json.dumps(out, ensure_ascii=False))
-    if out["status"] == "REFUSED":
-        return 2
+    if out["status"] != "RECORDED":
+        return 2 if out["status"] == "REFUSED" else 3
     return 0 if out["verdict"] == "PROVEN" else 1
 
 
