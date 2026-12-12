@@ -99,8 +99,8 @@ CREATE TABLE IF NOT EXISTS gpu_waiters (owner TEXT NOT NULL, workload TEXT NOT N
 CREATE TABLE IF NOT EXISTS gpu_probe_approval (id INTEGER PRIMARY KEY AUTOINCREMENT, key_id TEXT NOT NULL,
   key_json TEXT NOT NULL, approval_ref TEXT NOT NULL, approved_by TEXT NOT NULL, max_attempts INTEGER NOT NULL,
   cooldown_s REAL NOT NULL, created_wall_ns INTEGER NOT NULL, UNIQUE(key_id, approval_ref));
-CREATE TABLE IF NOT EXISTS gpu_probe_attempt (key_id TEXT NOT NULL, owner TEXT NOT NULL, token INTEGER NOT NULL,
-  granted_wall_ns INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gpu_probe_attempt (key_id TEXT NOT NULL, approval_id INTEGER NOT NULL, owner TEXT NOT NULL,
+  token INTEGER NOT NULL, granted_wall_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gpu_peak_record (
   key_id TEXT NOT NULL, key_json TEXT NOT NULL, run_id TEXT, gpu_uuid TEXT NOT NULL, owner TEXT NOT NULL,
   token INTEGER NOT NULL, profile TEXT NOT NULL, verdict TEXT NOT NULL, detail TEXT, baseline_pre_mib REAL,
@@ -158,9 +158,20 @@ def _check_proven(r) -> None:
     """The arbiter does not trust the caller's PROVEN: it re-checks what the meter requires (peak.py)."""
     if r.verdict.value != "PROVEN":
         return
-    from .peak import MIN_LOAD_SAMPLES
+    from .peak import MAX_GAP_S, MAX_PROBE_S, MIN_LOAD_SAMPLES, RECOVERY_TOLERANCE_MIB
+    peak, delta, ceiling = r.peak_mib, r.peak_delta_mib, r.ceiling_mib
+    bases = [b for b in (r.baseline_pre_mib, r.baseline_post_mib) if b is not None]
+    low = None if peak is None or delta is None else peak - delta        # the lowest baseline the meter used
     problems = [n for n, bad in (("samples", r.samples < MIN_LOAD_SAMPLES),
-                                 ("peak_delta_mib", r.peak_delta_mib is None or not r.peak_delta_mib > 0),
+                                 ("peak_mib", peak is None or not _finite(peak) or peak <= 0),
+                                 ("ceiling_mib", not _finite(ceiling) or ceiling <= 0),
+                                 ("peak_delta_mib", delta is None or not _finite(delta) or not 0 < delta <= ceiling),
+                                 # low = min(pre, post, lowest load sample): at or below both baselines, and never more
+                                 # than the dip tolerance below them (a deeper dip is INVALID)
+                                 ("peak - delta vs baselines", low is None or not bases or low > min(bases) + 1e-6
+                                  or low < min(bases) - RECOVERY_TOLERANCE_MIB - 1e-6),
+                                 ("duration_s", not _finite(r.duration_s) or not 0 < r.duration_s <= MAX_PROBE_S),
+                                 ("max_gap_s", not _finite(r.max_gap_s) or not 0 <= r.max_gap_s <= MAX_GAP_S),
                                  ("load_confirmed", not r.load_confirmed), ("workload_completed", not r.workload_completed),
                                  ("vram_recovered", not r.vram_recovered), ("baseline_pre_mib", r.baseline_pre_mib is None),
                                  ("baseline_post_mib", r.baseline_post_mib is None)) if bad]
@@ -480,22 +491,23 @@ class GpuArbiter:
         events.append(("GPU_ADMISSION_REFUSED", {"owner": owner, "workload": workload, "reasons": list(reasons), "detail": detail}))
         return Admission(False, None, tuple(reasons), detail, retry_after_s)
 
-    def _probe_refusal(self, db, key, now) -> tuple[str, float | None] | None:
+    def _probe_check(self, db, key, now) -> tuple[int | None, str | None, float | None]:
+        """(approval id, refusal detail, retry_after_s): a granted probe has an id and no detail."""
         kid, wall = key.id(), self._wall()
         ok = db.execute("SELECT * FROM gpu_probe_approval WHERE key_id=? ORDER BY id DESC LIMIT 1", (kid,)).fetchone()
         if ok is None:
-            return (f"no named approval for this peak probe key {kid[:12]} ({key.model}, ctx {key.num_ctx}): "
-                    "approve_probe() with an APROVADO HIGH first", None)
-        used = db.execute("SELECT COUNT(*) AS n FROM gpu_probe_attempt WHERE key_id=? AND granted_wall_ns>=?",
-                          (kid, ok["created_wall_ns"])).fetchone()["n"]
+            return None, (f"no named approval for this peak probe key {kid[:12]} ({key.model}, ctx {key.num_ctx}): "
+                          "approve_probe() with an APROVADO HIGH first"), None
+        used = db.execute("SELECT COUNT(*) AS n FROM gpu_probe_attempt WHERE approval_id=?", (ok["id"],)).fetchone()["n"]
         if used >= ok["max_attempts"]:
-            return f"peak probe {kid[:12]} already used its {ok['max_attempts']} attempts under {ok['approval_ref']}", None
+            return None, f"peak probe {kid[:12]} already used its {ok['max_attempts']} attempts under {ok['approval_ref']}", None
         last = db.execute("SELECT MAX(granted_wall_ns) AS t FROM gpu_probe_attempt WHERE key_id=?", (kid,)).fetchone()["t"]
-        if last is not None:                # the cooldown runs from the last attempt under ANY approval of this key
-            wait = ok["cooldown_s"] - (wall - last) / NS_PER_S
+        if last is not None and ok["cooldown_s"] > 0:  # from the last attempt under ANY approval of this key
+            # a wall clock pulled back (NTP) never makes the wait longer than the cooldown itself
+            wait = min(ok["cooldown_s"], ok["cooldown_s"] - (wall - last) / NS_PER_S)
             if wait > 0:
-                return f"peak probe {kid[:12]} is cooling down: {wait:.0f} s left of {ok['cooldown_s']:.0f}", wait
-        return None
+                return None, f"peak probe {kid[:12]} is cooling down: {wait:.0f} s left of {ok['cooldown_s']:.0f}", wait
+        return ok["id"], None, None
 
     def _decide(self, db, owner, workload, vram_mib, pid, started, peak_proven, isolated, sample, now, events,
                 probe=None) -> Admission:
@@ -545,9 +557,9 @@ class GpuArbiter:
             return self._refuse(db, owner, workload, now, (REASON_EXTERNAL,),
                                 f"GPU at {sample.util_gpu_pct:.0f} % with no lease of ours (limit {busy_above:.0f} % in {profile.value})", events)
         if probe is not None:
-            refused = self._probe_refusal(db, probe, now)
+            approval_id, refused, retry = self._probe_check(db, probe, now)
             if refused is not None:
-                return self._refuse(db, owner, workload, now, (REASON_PROBE,), refused[0], events, refused[1])
+                return self._refuse(db, owner, workload, now, (REASON_PROBE,), refused, events, retry)
             idle_max = self._reserve + PROBE_IDLE_SLACK_MIB
             if sample.vram_used_mib > idle_max:
                 return self._refuse(db, owner, workload, now, (REASON_MEMORY,),
@@ -572,8 +584,8 @@ class GpuArbiter:
                    "probe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (gpu, owner, token, workload, vram_mib, sample.vram_used_mib, pid, now, lease.expires_ns, started, probe_id))
         if probe_id is not None:
-            db.execute("INSERT INTO gpu_probe_attempt(key_id,owner,token,granted_wall_ns) VALUES(?,?,?,?)",
-                       (probe_id, owner, token, self._wall()))
+            db.execute("INSERT INTO gpu_probe_attempt(key_id,approval_id,owner,token,granted_wall_ns) VALUES(?,?,?,?,?)",
+                       (probe_id, approval_id, owner, token, self._wall()))
         waiter = db.execute("SELECT since_ns FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload)).fetchone()
         db.execute("DELETE FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload))
         if waiter is not None and now >= waiter["since_ns"]:          # a waiter that finally got the GPU: the wait was MEASURED (monotonic)
@@ -683,6 +695,12 @@ class GpuArbiter:
             row = self._current(db, lease, now)
             if row is None or row["probe_key"] != record.key.id():
                 raise PermissionError("record_peak needs the live peak-probe lease of this same key")
+            if record.ceiling_mib > row["vram_mib"]:
+                raise ValueError(f"ceiling {record.ceiling_mib:.0f} MiB is above the lease's {row['vram_mib']:.0f} MiB: "
+                                 "the probe's ceiling is what its lease asked for")
+            if record.verdict.value == "PROVEN" and record.duration_s > (now - row["granted_ns"]) / NS_PER_S + 1.0:
+                raise ValueError(f"a {record.duration_s:.0f} s probe cannot fit in a lease granted "
+                                 f"{(now - row['granted_ns']) / NS_PER_S:.0f} s ago")
             if db.execute("SELECT 1 FROM gpu_peak_record WHERE key_id=? AND token=?",
                           (record.key.id(), lease.token)).fetchone() is not None:
                 raise PermissionError(f"lease token {lease.token} already recorded its probe: one probe, one record")
@@ -720,10 +738,11 @@ class GpuArbiter:
         with self._mutex, self._tx() as db:
             kid = key.id()
             since = self._wall() - int(PEAK_TTL_S * NS_PER_S)
-            bad = db.execute("SELECT MAX(measured_wall_ns) AS t FROM gpu_peak_record WHERE key_id=? AND verdict IN "
-                             "('OOM','INVALID')", (kid,)).fetchone()["t"]
+            # "later" is insertion order (rowid), not the wall clock, which NTP can move backwards
+            bad = db.execute("SELECT MAX(rowid) AS r FROM gpu_peak_record WHERE key_id=? AND verdict IN "
+                             "('OOM','INVALID')", (kid,)).fetchone()["r"]
             row = db.execute("SELECT COUNT(DISTINCT token) AS n, MAX(peak_delta_mib) AS p FROM gpu_peak_record "
-                             "WHERE key_id=? AND verdict='PROVEN' AND measured_wall_ns>=? AND measured_wall_ns>?",
+                             "WHERE key_id=? AND verdict='PROVEN' AND measured_wall_ns>=? AND rowid>?",
                              (kid, since, -1 if bad is None else bad)).fetchone()
         return float(row["p"]) if row["n"] >= PROVEN_REPEATS and row["p"] is not None else None
 

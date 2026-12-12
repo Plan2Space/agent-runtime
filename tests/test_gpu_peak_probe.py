@@ -654,3 +654,76 @@ def test_an_approval_allows_at_most_ten_attempts(world):                        
     arb, _, _, _ = world
     with pytest.raises(ValueError):
         approve(arb, max_attempts=11)
+
+
+# ------------------------------------------------------------------------------------------------ review round 3
+@pytest.mark.parametrize("bad", [{"peak_mib": None}, {"peak_delta_mib": 1.0}, {"peak_delta_mib": 99999.0},
+                                 {"peak_mib": 99999.0}, {"ceiling_mib": 0.0}, {"duration_s": 601.0},
+                                 {"max_gap_s": 2.5}])
+def test_a_proven_record_must_be_numerically_coherent(world, bad):                               # F1, F3
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    with pytest.raises(ValueError):
+        arb.record_peak(lease, rec.__class__(**{**rec.__dict__, **bad}), run_id="r1")
+
+
+def test_a_record_cannot_declare_a_ceiling_above_its_lease(world):                              # F2
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)                                            # lease of 10000 MiB
+    rec = clean_probe(src, clock)
+    with pytest.raises(ValueError):
+        arb.record_peak(lease, rec.__class__(**{**rec.__dict__, "ceiling_mib": 10500.0}), run_id="r1")
+
+
+def test_a_proven_record_cannot_last_longer_than_its_lease_has_existed(world):                  # F3
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)                                         # ~11 s of clock since the grant
+    with pytest.raises(ValueError):
+        arb.record_peak(lease, rec.__class__(**{**rec.__dict__, "duration_s": 300.0}), run_id="r1")
+
+
+def test_the_ttl_survives_a_reboot_that_resets_the_monotonic_clock(world):                      # F5
+    arb, src, clock, _ = world
+    clock.advance(40 * 86400)                                             # the machine was up 40 days
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    clock.reboot()
+    clock.advance(31 * 86400)                                             # monotonic 31 d < the 40 d stamps
+    assert arb.proven_peak(key()) is None                                 # a monotonic TTL would still accept them
+
+
+def test_a_read_only_import_of_the_arbiter_does_not_load_the_peak_meter():                      # peek
+    import subprocess
+    import sys
+    out = subprocess.run([sys.executable, "-c", "import sys, agent_runtime.gpu.arbiter; "
+                          "print('agent_runtime.gpu.peak' in sys.modules)"], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"
+
+
+def test_the_table_itself_refuses_a_second_record_of_the_same_probe(world):                    # UNIQUE
+    import sqlite3
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    arb.record_peak(lease, clean_probe(src, clock), run_id="r1")
+    with sqlite3.connect(arb.path) as db:
+        db.execute("DROP TRIGGER gpu_peak_record_no_update")
+        cols = [r[1] for r in db.execute("PRAGMA table_info(gpu_peak_record)")]
+        row = db.execute("SELECT * FROM gpu_peak_record").fetchone()
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(f"INSERT INTO gpu_peak_record({','.join(cols)}) VALUES({','.join('?' * len(cols))})", row)
+
+
+def test_a_later_oom_revokes_even_when_the_wall_clock_went_back(world):                         # F6
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    clock.wall_offset -= 3600 * NS_PER_S                                  # NTP pulls the wall clock back an hour
+    approve(arb, max_attempts=1, cooldown_s=0, ref="APROVADO HIGH " + "e" * 40)
+    adm = probe(arb)
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    m.oom("CUDA error: out of memory")
+    arb.record_peak(adm.lease, m.finish(), run_id="oom")
+    assert arb.proven_peak(key()) is None
