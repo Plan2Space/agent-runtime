@@ -8,12 +8,14 @@ import http.server
 import json
 import os
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
 import pytest
 
 from agent_runtime import local_tool_loop as ltl
+from agent_runtime.agents.tools import Bounded
 from agent_runtime.gpu.arbiter import GpuArbiter
 from agent_runtime.gpu.fake import make_sample
 from agent_runtime.local_tool_loop import (EngineCli, FixturePlan, LeasePlan, LocalOnlyError, LocalToolLoop,
@@ -457,15 +459,17 @@ def test_a_session_id_outside_the_contract_is_refused(arb, engine_root, tmp_path
 
 # ------------------------------------------------------------------------------------------------------- EngineCli
 class Runner:
-    def __init__(self, stdout='{"status": "OK"}', rc=0, exc=None):
+    def __init__(self, stdout='{"status": "OK"}', rc=0, exc=None, timed_out=False, kill_failed=False):
         self.stdout, self.rc, self.exc = stdout, rc, exc
+        self.timed_out, self.kill_failed = timed_out, kill_failed
         self.calls = []
 
     def __call__(self, argv, **kw):
         self.calls.append((argv, kw))
         if self.exc:
             raise self.exc
-        return subprocess.CompletedProcess(argv, self.rc, self.stdout, "")
+        return Bounded(None if self.timed_out else self.rc, self.timed_out, self.stdout, "", 0.1,
+                       kill_failed=self.kill_failed)
 
 
 def test_engine_cli_builds_through_the_model_channel(tmp_path):
@@ -498,7 +502,9 @@ def test_engine_cli_renders_in_request_mode(tmp_path):
 
 @pytest.mark.parametrize("runner, code", [
     (Runner(stdout="not json"), "ENGINE_FAILED"), (Runner(stdout="[1]"), "ENGINE_FAILED"),
-    (Runner(exc=subprocess.TimeoutExpired("x", 1)), "ENGINE_TIMEOUT"), (Runner(exc=OSError("gone")), "ENGINE_FAILED")])
+    (Runner(stdout="", timed_out=True), "ENGINE_TIMEOUT"), (Runner(exc=OSError("gone")), "ENGINE_FAILED"),
+    (Runner(stdout='{"status": "OK"}', timed_out=True), "ENGINE_TIMEOUT"),
+    (Runner(stdout="", timed_out=True, kill_failed=True), "ENGINE_KILL_FAILED")])
 def test_engine_cli_failures_are_typed(tmp_path, runner, code):
     with pytest.raises(LocalOnlyError) as e:
         EngineCli(tmp_path, python="py.exe", runner=runner).build(FIXTURE, "runs", "r1")
@@ -659,17 +665,49 @@ def test_a_camera_that_is_not_a_string_is_not_allowed(arb, engine_root, tmp_path
     assert rec["error"]["code"] == "CAMERA_NOT_ALLOWED"
 
 
-def test_an_engine_timeout_kills_the_whole_process_tree(tmp_path):                                         # M2
+def test_an_engine_timeout_kills_the_whole_tree_and_returns_in_bounded_time(tmp_path):                  # M2
     import sys
+    import time
     pidfile = tmp_path / "grandchild.pid"
     code = ("import subprocess,sys,time;"
-            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
-            f"open(r'{pidfile}','w').write(str(c.pid));time.sleep(120)")
-    with pytest.raises(subprocess.TimeoutExpired):
-        ltl.run_engine([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
+            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)']);"
+            f"open(r'{pidfile}','w').write(str(c.pid));time.sleep(600)")
+    t0 = time.monotonic()
+    done = ltl.run_engine([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
+    assert time.monotonic() - t0 < 30.0                    # a grandchild holding the pipes cannot hang the lease
+    assert done.timed_out and not done.kill_failed          # the tree was confirmed dead, not just the child
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="tasklist is Windows-only")
+def test_the_grandchild_is_gone_after_an_engine_timeout(tmp_path):                                         # M2
+    pidfile = tmp_path / "grandchild.pid"
+    code = ("import subprocess,sys,time;"
+            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)']);"
+            f"open(r'{pidfile}','w').write(str(c.pid));time.sleep(600)")
+    ltl.run_engine([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
     pid = int(pidfile.read_text())
     out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
     assert str(pid) not in out                                            # the grandchild (a SketchUp, say) is gone too
+
+
+def test_a_tree_that_could_not_be_killed_is_its_own_code_and_the_gpu_is_not_handed_on(arb, engine_root, tmp_path):
+    engine = FakeEngine(engine_root)
+
+    def survivor():
+        raise LocalOnlyError("ENGINE_KILL_FAILED", "build timed out and its tree could not be confirmed dead")
+    engine.on_build = survivor
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]), engine=engine)
+    rec = lp.run_session("s1", [BUILD])
+    assert rec["error"]["code"] == "ENGINE_KILL_FAILED"
+    assert rec["leases"][-1]["workload"] == "sketchup" and rec["leases"][-1]["release"]["released"] is True
+
+
+def test_a_lease_lost_during_the_only_build_fails_the_session(arb, engine_root, tmp_path, monkeypatch):    # :562
+    engine = FakeEngine(engine_root)
+    engine.on_build = lambda: monkeypatch.setattr(arb, "validate", lambda lease: False)
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]), engine=engine)
+    rec = lp.run_session("s1", [BUILD])
+    assert rec["error"]["code"] == "LEASE_LOST" and rec["leases"][-1]["lost"] is True
 
 
 @pytest.mark.parametrize("flag, proven", [([], False), (["--peak-proven"], True)])

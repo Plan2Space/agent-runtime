@@ -42,11 +42,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agents.tools import _SECRET_ENV, scrubbed_env
+from .agents.tools import _SECRET_ENV, Bounded, run_bounded, scrubbed_env
 from .durable_file import write_durable
 from .gpu import GpuArbiter, GpuRefused, SlotHandle, gpu_slot
 from .gpu_job import lease_span_id
-from .local_gate import _kill_tree
 
 SCHEMA = "p2s.local_tool_loop.v1"
 TOOLS = ("build_room", "render_room")
@@ -211,15 +210,21 @@ class EngineCli:
     def _invoke(self, kind: str, argv: list[str]) -> dict:
         try:
             done = self._run(argv, cwd=self.root, env=self._env(), timeout=self._timeouts[kind])
-        except subprocess.TimeoutExpired as exc:
-            raise LocalOnlyError("ENGINE_TIMEOUT", f"{kind} took more than {self._timeouts[kind]:.0f} s; its process "
-                                                   "tree was killed") from exc
         except (OSError, subprocess.SubprocessError) as exc:
             raise LocalOnlyError("ENGINE_FAILED", f"{kind} did not start: {exc.__class__.__name__}") from exc
+        if done.kill_failed:
+            # Something the engine started may still hold the GPU. The lease is NOT handed on as free: the arbiter
+            # keeps the GPU on hold after the release until the VRAM is back near its pre-job level (GPU-R14), so a
+            # surviving SketchUp/V-Ray blocks the next admission instead of sharing the card with it.
+            raise LocalOnlyError("ENGINE_KILL_FAILED", f"{kind} timed out or was stopped and its process tree could "
+                                                       "not be confirmed dead")
+        if done.timed_out:
+            raise LocalOnlyError("ENGINE_TIMEOUT", f"{kind} took more than {self._timeouts[kind]:.0f} s; its process "
+                                                   "tree was killed")
         try:
             doc = json.loads(done.stdout)
         except ValueError as exc:
-            raise LocalOnlyError("ENGINE_FAILED", f"{kind} printed no JSON (exit {done.returncode})") from exc
+            raise LocalOnlyError("ENGINE_FAILED", f"{kind} printed no JSON (exit {done.exit_code})") from exc
         if not isinstance(doc, dict):
             raise LocalOnlyError("ENGINE_FAILED", f"{kind} printed {type(doc).__name__}, not an object")
         return doc
@@ -240,20 +245,13 @@ class EngineCli:
                                        "--requested-by-json", json.dumps(requested_by, sort_keys=True)])
 
 
-def run_engine(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> subprocess.CompletedProcess:
-    """One engine subprocess, no shell. On timeout its WHOLE process tree is killed (``local_gate._kill_tree``:
-    ``taskkill /T``), so a SketchUp or V-Ray it started is gone before the caller releases the GPU lease. Every
-    process ended here was started by this call."""
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", shell=False,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
-        try:
-            out, err = p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_tree(p)
-            p.communicate()
-            raise
-    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+def run_engine(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> Bounded:
+    """One engine subprocess, no shell, through ``agents.tools.run_bounded``: on timeout the WHOLE process tree is
+    killed and the pipes are read with a bounded grace, so this returns in at most ``timeout`` + ~15 s even when a
+    grandchild (a SketchUp or V-Ray) survives and holds the pipes. Such a survivor comes back as ``kill_failed``,
+    never as a hang that would keep the GPU lease alive by heartbeat. Every process ended here was started by this
+    call."""
+    return run_bounded(argv, cwd, timeout, env=env)
 
 
 def tools_digest(tools: list[dict]) -> str:
@@ -323,9 +321,14 @@ class LocalToolLoop:
         entry = {"workload": workload, "vram_mib": mib, "gpu_uuid": lease.gpu_uuid, "token": lease.token,
                  "waited_s": round(self._mono() - t0, 3), "lost": False}
         rec["leases"].append(entry)
-        with stack:
-            yield slot
-            entry["lost"] = slot.lost or not slot.still_valid()     # fencing AFTER the work too: lost or taken over
+        try:
+            with stack:
+                yield slot
+                entry["lost"] = slot.lost or not slot.still_valid()     # fencing AFTER the work too: lost or taken over
+        finally:
+            done = slot.released        # what the release measured; the GPU stays on hold until the VRAM is back
+            entry["release"] = (None if done is None else
+                                {"released": done.released, "vram_recovered": done.vram_recovered})
 
     @staticmethod
     def _fence(slot: SlotHandle, what: str) -> None:
