@@ -133,3 +133,16 @@ def test_a_starved_monitor_thread_does_not_close_the_gate_on_arbiter_time_that_s
             arb.tick = real
     finally:
         mon.stop()
+
+
+def test_slow_beats_under_load_are_waited_for(tmp_path, clock_kw):
+    """Under load one beat (a SQLite write) has taken over a second. The wait for more beats is only a hang guard."""
+    arb = GpuArbiter(tmp_path / "g.sqlite", WallSource(), monitor_stale_s=0.5, **clock_kw)
+    real = arb.tick
+    arb.tick = lambda: (time.sleep(1.1), real())[1]
+    mon = GpuMonitor(arb, interval_s=0.05)
+    mon.start()
+    try:
+        assert wait_for(lambda: mon.beats >= 4)
+    finally:
+        mon.stop()
