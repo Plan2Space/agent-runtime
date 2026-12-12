@@ -3,7 +3,8 @@
 The driver only executes and measures. The ``EngineKey`` (and its named approval) comes from outside. It runs the engine's
 own command line as a child process and, if it has to stop, kills that process tree only (by PID, never by name).
 PROVEN needs the whole job done AND seen doing GPU work: versions of the run equal to the key, every planned frame
-rendered by V-Ray GPU at the key's resolution, the GPU busy for at least half of the frame time, no process left behind.
+rendered by V-Ray GPU at the key's resolution, the GPU busy for at least half of the time vray.exe was running (export
+and baselines do not count), no process left behind.
 
     python -m agent_runtime.gpu_engine_probe --keys keys.json --key-id <id> --ceiling-mib 9000 --gpu-arbiter-db <db>
         --engine-repo <checkout> --engine-python <python> --out-dir <dir>
@@ -35,7 +36,8 @@ SETTLE_S = 60.0
 IMAGES = ("SketchUp.exe", "vray.exe")
 RTX_FLAG = "-rtEngine=7"
 BUSY_UTIL_PCT = 50.0
-MIN_BUSY_SHARE = 0.5            # of the summed frame time; a CPU render leaves the GPU idle
+MIN_BUSY_SHARE = 0.5            # of the time vray.exe runs (and of the frame time); a CPU render leaves the GPU idle
+MIN_SEEN_SHARE = 0.8            # of the frame time V-Ray reports: vray.exe has to have been watched that long
 OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate|unable to allocate|cudamalloc|not enough memory",
                            re.IGNORECASE)
 
@@ -46,13 +48,9 @@ class Refused(Exception):
 
 def running_images() -> set[str]:
     """Which of SketchUp/V-Ray have a process now. Raises when the process table cannot be read."""
-    found = set()
-    for name in IMAGES:
-        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {name}"], capture_output=True,
-                             check=True, timeout=30, stdin=subprocess.DEVNULL).stdout
-        if f'"{name}"'.lower().encode() in out.lower():
-            found.add(name)
-    return found
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, check=True, timeout=30,
+                         stdin=subprocess.DEVNULL).stdout.lower()     # one call: it runs every tick
+    return {name for name in IMAGES if f'"{name}"'.lower().encode() in out}
 
 
 def nvidia_driver() -> str:
@@ -73,15 +71,18 @@ def kill_tree(proc) -> bool:
 
 
 class _Tap:
-    """The telemetry source, keeping the seconds in which the GPU was busy."""
+    """The telemetry source, keeping for the samples taken while ``vray.exe`` runs: the seconds, and the busy ones."""
 
     def __init__(self, source):
-        self.source, self.busy_s, self._last = source, 0.0, None
+        self.source, self.in_vray, self.vray_s, self.busy_s, self._last = source, False, 0.0, 0.0, None
 
     def read(self, now_ns):
         s = self.source.read(now_ns)
-        if self._last is not None and s.util_gpu_pct is not None and s.util_gpu_pct >= BUSY_UTIL_PCT:
-            self.busy_s += min((now_ns - self._last) / NS_PER_S, 2.0)
+        if self.in_vray and self._last is not None:
+            dt = min((now_ns - self._last) / NS_PER_S, 2.0)
+            self.vray_s += dt
+            if s.util_gpu_pct is not None and s.util_gpu_pct >= BUSY_UTIL_PCT:
+                self.busy_s += dt
         self._last = now_ns
         return s
 
@@ -187,8 +188,10 @@ def _measure(slot, tap, key, job, cmd, repo, run_dir, log, ceiling_mib, max_s, p
             proc = start(cmd, repo, log)
             watcher.start()
             while not meter.aborted:
-                if not seen and processes():
+                running = processes()
+                if not seen and running:
                     seen = meter.confirm_running(True)
+                tap.in_vray = "vray.exe" in running
                 if not meter.observe() or proc.poll() is not None:
                     break
                 sleep(TICK_S)
@@ -200,6 +203,7 @@ def _measure(slot, tap, key, job, cmd, repo, run_dir, log, ceiling_mib, max_s, p
         except Exception as exc:                                                # noqa: BLE001 - recorded, not lost
             failure = f"{type(exc).__name__}: {exc}"
     finally:
+        tap.in_vray = False
         done.set()
         stop_child()                        # also on an interruption: never leave the engine running
     meter.stop()
@@ -227,7 +231,7 @@ def _measure(slot, tap, key, job, cmd, repo, run_dir, log, ceiling_mib, max_s, p
                                    detail=f"out of memory in the engine's log; {record.detail}")
     if record.verdict is Verdict.PROVEN:
         try:
-            wrong = _judge_run(key, job, run_dir, tap.busy_s)
+            wrong = _judge_run(key, job, run_dir, tap.vray_s, tap.busy_s)
         except Exception as exc:                                                # noqa: BLE001 - unreadable = unproven
             wrong = (Verdict.FAILED, f"the run's manifest could not be read: {type(exc).__name__}: {exc}")
         if wrong:
@@ -239,7 +243,7 @@ def _text(*paths: Path) -> str:
     return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in paths if p.is_file())
 
 
-def _judge_run(key: EngineKey, job: dict, run_dir: Path, busy_s: float) -> tuple[Verdict, str] | None:
+def _judge_run(key: EngineKey, job: dict, run_dir: Path, vray_s: float, busy_s: float) -> tuple[Verdict, str] | None:
     """None when the run is what the key describes and really used the GPU."""
     name = "run_manifest.json" if key.kind == "build" else "render_manifest.json"
     m = json.loads((run_dir / name).read_text(encoding="utf-8"))
@@ -268,8 +272,10 @@ def _judge_run(key: EngineKey, job: dict, run_dir: Path, busy_s: float) -> tuple
         if f"{width}x{height}" != key.resolution:
             return Verdict.INVALID, f"frame {o['key']} is {width}x{height}, the key says {key.resolution}"
         frame_s += r["frame_s"]
-    if busy_s < MIN_BUSY_SHARE * frame_s:
-        return Verdict.INVALID, (f"the GPU was busy for {busy_s:.0f} s of {frame_s:.0f} s of frames: "
+    if vray_s < MIN_SEEN_SHARE * frame_s:
+        return Verdict.INVALID, f"vray.exe was watched for {vray_s:.0f} s of {frame_s:.0f} s of frames"
+    if busy_s < MIN_BUSY_SHARE * max(vray_s, frame_s):
+        return Verdict.INVALID, (f"the GPU was busy for {busy_s:.0f} s of the {vray_s:.0f} s vray.exe ran: "
                                  "the render did not run on it")
     return None
 

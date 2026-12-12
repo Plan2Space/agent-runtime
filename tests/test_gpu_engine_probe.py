@@ -45,7 +45,9 @@ class Machine:
 
     def __init__(self, tmp_path, kind="render", *, used=LOADED, util=95.0, rc=0, ticks=TICKS, frame_s=10.0,
                  size=(1600, 900), flags=("-rtEngine=7", "-rtNoise=0.02"), sketchup="26.0.429", vray="7.0",
-                 status="OK", verdict="PASS", frames=("day_a",), log="", orphan=False, image="SketchUp.exe"):
+                 status="OK", verdict="PASS", frames=("day_a",), log="", orphan=False, image=None, export_ticks=0,
+                 busy_ticks=None):
+        image = image or ("vray.exe" if kind == "render" else "SketchUp.exe")
         self.__dict__.update(locals())
         self.clock, self.src = Clock(), Source()
         self.arb = GpuArbiter(tmp_path / "g.sqlite", self.src, clock_ns=self.clock, wall_ns=self.clock, lease_s=300,
@@ -68,6 +70,8 @@ class Machine:
         self.commands.append(cmd)
         self.run_dir = self.out / cmd[cmd.index("--run-id") + 1]
         self.running, self.src.used, self.src.util = {self.image}, self.used, self.util
+        if self.export_ticks:                      # SketchUp exporting the scene, GPU busy, before V-Ray starts
+            self.running, self.src.util = {"SketchUp.exe"}, 95.0
         log.write_text(self.log, encoding="utf-8")
         return self
 
@@ -103,6 +107,11 @@ class Machine:
         time.sleep(0.001)
         if self.commands and self.code is None:
             self.left -= 1
+            gone = self.ticks - self.left
+            if self.export_ticks and gone == self.export_ticks:
+                self.running, self.src.util = {self.image}, self.util
+            if self.busy_ticks is not None and gone == self.busy_ticks:
+                self.src.util = 3.0
             if self.left <= 0:
                 self.finish(self.rc)
 
@@ -145,7 +154,12 @@ def test_a_clean_run_on_the_gpu_is_proven_with_the_engines_own_command(tmp_path,
     ({"rc": 1}, "FAILED", "did not complete"),
     ({"ticks": 3}, "FAILED", "load samples"),
     ({"orphan": True}, "FAILED", "left a process behind"),
-    ({"image": "other.exe", "orphan": False}, "PROVEN", ""),
+    ({"export_ticks": 20, "ticks": 60, "util": 3.0}, "INVALID", "busy"),     # only SketchUp's export used the GPU
+    ({"ticks": 200, "busy_ticks": 30}, "INVALID", "busy"),                   # idle during almost all of the render
+    ({"ticks": 200, "busy_ticks": 30, "frame_s": 1.0}, "INVALID", "busy"),   # whatever frame time V-Ray reports
+    ({"frame_s": 100.0}, "INVALID", "watched"),
+    ({"image": "SketchUp.exe"}, "INVALID", "watched"),
+    ({"export_ticks": 20, "ticks": 60}, "PROVEN", ""),
 ])
 def test_only_a_complete_run_that_used_the_gpu_is_proven(tmp_path, change, verdict, word):
     m = Machine(tmp_path, **change)
@@ -262,3 +276,13 @@ def test_a_telemetry_failure_after_the_grant_is_recorded_not_lost(tmp_path, monk
     out = m.run()
     assert out["status"] == "RECORDED" and out["verdict"] == "FAILED" and "nvml went away" in out["detail"], out
     assert m.records() == ["FAILED"] and m.commands == []
+
+
+def test_the_process_table_is_read_once_and_by_exact_image_name(monkeypatch):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"stdout": b'"vray.exe","12","Console"\r\n"notSketchUp.exe","13","Console"\r\n'})()
+    monkeypatch.setattr(ep.subprocess, "run", run)
+    assert ep.running_images() == {"vray.exe"} and len(calls) == 1
