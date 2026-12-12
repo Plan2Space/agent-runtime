@@ -2,6 +2,7 @@
 engine writes. One report of each type, a soft failure, a construction WARN, and every "sem verificação" case."""
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -17,10 +18,31 @@ def check(ok, enforcement=None):
 
 
 def write(run_dir, name, doc, *, roles=("validation_report",)):
+    """The engine's real shapes: a build manifest lists each report with its sha256 (the functional precheck apart,
+    in ``functional_precheck``); a render manifest has ``run_id`` and ``verdict`` and lists no report."""
     run_dir.mkdir(exist_ok=True)
-    (run_dir / name).write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+    path = run_dir / name
+    if name == "render_report.json" and isinstance(doc, dict):
+        doc = {"run_id": "r1", **doc}
+    path.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+    if name == "render_report.json":
+        manifest = run_dir / "render_manifest.json"
+        manifest.write_text(json.dumps({"run_id": "r1", "outputs": [], "verdict": doc["verdict"]}), encoding="utf-8")
+        return manifest
+
+    def entry(role):
+        f = run_dir / f"{role}.json"
+        sha = hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else "0" * 64
+        return {"role": role, "path": f.name, "sha256": sha, "bytes": 1}
+
+    body = {"schema_version": "1.0.0", "run_id": "r1", "verdict": "PASS",
+            "artifacts": [{"role": "skp", "path": "room.skp", "sha256": "1" * 64, "bytes": 3}]
+            + [entry(r) for r in roles if r != "functional_precheck"]}
+    if "functional_precheck" in roles:
+        e = entry("functional_precheck")
+        body["functional_precheck"] = {"path": e["path"], "sha256": e["sha256"], "verdict": "PASS", "failed": []}
     manifest = run_dir / "run_manifest.json"
-    manifest.write_text(json.dumps({"artifacts": [{"role": r, "path": f"{r}.json"} for r in roles]}), encoding="utf-8")
+    manifest.write_text(json.dumps(body), encoding="utf-8")
     return manifest
 
 
@@ -102,3 +124,54 @@ def test_a_manifest_path_never_leaves_its_directory(tmp_path):
     m = tmp_path / "run" / "run_manifest.json"
     m.write_text(json.dumps({"artifacts": [{"role": "validation_report", "path": "../secret.json"}]}), encoding="utf-8")
     assert verification(m, "build") == [{"report": "validation_report.json", "verdict": None, **UNVERIFIED}]
+
+
+# ----------------------------------------------------------------------------------- review of #131
+def test_a_report_left_by_an_older_run_is_not_this_runs_count(tmp_path):
+    m = write(tmp_path, "validation_report.json", {"verdict": "PASS", "checks": [check(True)] * 55})
+    body = json.loads(m.read_text(encoding="utf-8"))
+    m.write_text(json.dumps({**body, "artifacts": []}), encoding="utf-8")       # this run failed before writing it
+    assert verification(m, "build") == [{"report": "validation_report.json", "verdict": None, **UNVERIFIED}]
+
+
+def test_a_report_that_is_not_the_one_the_manifest_hashed_is_unverified(tmp_path):
+    m = write(tmp_path, "validation_report.json", {"verdict": "PASS", "checks": [check(True)]})
+    (tmp_path / "validation_report.json").write_text('{"verdict": "PASS", "checks": [{"pass": true}]}', encoding="utf-8")
+    assert one(verification(m, "build"), "validation_report.json")["n"] is None
+
+
+@pytest.mark.parametrize("manifest_change", [{"verdict": None}, {"run_id": "other"}, {"verdict": "FAIL"}])
+def test_a_render_report_this_run_did_not_write_is_unverified(tmp_path, manifest_change):
+    m = write(tmp_path, "render_report.json", {"verdict": "PASS", "checks": [check(True)]})
+    m.write_text(json.dumps({"run_id": "r1", "verdict": "PASS", **manifest_change}), encoding="utf-8")
+    assert verification(m, "render") == [{"report": "render_report.json", "verdict": None, **UNVERIFIED}]
+
+
+def test_a_soft_failure_of_the_validation_report_is_not_a_warning(tmp_path):
+    m = write(tmp_path, "validation_report.json", {"verdict": "PASS", "checks": [check(True), check(False, "soft")]})
+    assert one(verification(m, "build"), "validation_report.json")["warnings"] == 0
+
+
+@pytest.mark.parametrize("name, doc", [
+    ("validation_report.json", {"verdict": "PASS", "checks": [{"pass": "yes"}]}),
+    ("validation_report.json", "[" * 100_000),
+    ("construction_report.json", {"verdict": "PASS", "components": {"a": {"checks": [{"status": ["PASS"]}]}}}),
+])
+def test_odd_report_content_is_unverified_and_never_raises(tmp_path, name, doc):
+    m = write(tmp_path, name, doc, roles=(name[:-5],))
+    assert one(verification(m, "build"), name)["n"] is None
+
+
+@pytest.mark.parametrize("body", ['{"artifacts": [{"role": ["a"]}, {"role": {}}, 3]}', "[" * 100_000,
+                                  '{"artifacts": 7, "functional_precheck": [1]}'])
+def test_an_odd_manifest_is_unverified_and_never_raises(tmp_path, body):
+    m = tmp_path / "run_manifest.json"
+    m.write_text(body, encoding="utf-8")
+    assert verification(m, "build") == [{"report": "validation_report.json", "verdict": None, **UNVERIFIED}]
+
+
+def test_without_a_render_verdict_no_report_is_read(tmp_path):
+    (tmp_path / "render_report.json").write_text(json.dumps({"checks": [check(True)]}), encoding="utf-8")
+    m = tmp_path / "render_manifest.json"
+    m.write_text("{}", encoding="utf-8")
+    assert verification(m, "render") == [{"report": "render_report.json", "verdict": None, **UNVERIFIED}]
