@@ -39,7 +39,7 @@ def clock_kw():
     return {"clock_ns": StepClock()}
 
 
-def wait_for(predicate, seconds=3.0):
+def wait_for(predicate, seconds=30.0):                 # hang guard, not a performance claim (#122)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if predicate():

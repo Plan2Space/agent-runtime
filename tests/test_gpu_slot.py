@@ -132,7 +132,7 @@ def test_a_heartbeat_that_cannot_reach_the_arbiter_is_not_silent(arb):
         a.heartbeat = locked
         assert wait_for(lambda: slot.heartbeat_errors >= 2)
         assert not slot.lost                                # inside the lease: still hopeful, but counted
-        assert wait_for(lambda: slot.lost, seconds=3.0)     # past the lease: told to stop
+        assert wait_for(lambda: slot.lost)                  # past the lease: told to stop
         assert not slot.still_valid()
 
 
@@ -141,7 +141,7 @@ def test_the_renewed_lease_is_the_one_the_work_holds(arb, clock):
     with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
         first = slot.lease.expires_ns
         clock.ns += 100_000_000                            # arbiter time moves; the next heartbeat renews from there
-        assert wait_for(lambda: slot.lease.expires_ns > first, seconds=30.0)
+        assert wait_for(lambda: slot.lease.expires_ns > first)
 
 
 def test_a_release_that_fails_never_hides_the_error_of_the_work(arb):
@@ -163,7 +163,7 @@ def test_a_heartbeat_slower_than_a_third_of_the_lease_is_refused(arb):
             pass
 
 
-def wait_for(predicate, seconds=3.0):
+def wait_for(predicate, seconds=30.0):                 # hang guard, not a performance claim (#122)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if predicate():
