@@ -3,11 +3,14 @@
 import threading
 import time
 
+import pytest
+
 from agent_runtime.gpu.arbiter import REASON_TELEMETRY, GpuArbiter
 from agent_runtime.gpu.fake import FAKE_UUID, make_sample
 from agent_runtime.gpu.slot import GpuRefused, gpu_slot
 
 BASELINE_MIB = 4000.0
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
 
 
 class CountingSource:
