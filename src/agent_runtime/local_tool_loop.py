@@ -151,7 +151,7 @@ class OllamaHttp:
 
     def __init__(self, base_url: str, *, timeout_s: float = 30.0, chat_timeout_s: float = 600.0):
         self.host, self.port = check_endpoint(base_url)
-        self.endpoint = f"{self.host}:{self.port}"
+        self.endpoint = f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
         self._timeout = timeout_s
         self._chat_timeout = chat_timeout_s
 
@@ -163,7 +163,8 @@ class OllamaHttp:
             resp = conn.getresponse()
             raw = resp.read()
             if resp.status != 200:
-                raise LocalOnlyError("OLLAMA_UNAVAILABLE", f"{method} {path} answered HTTP {resp.status}")
+                why = raw.decode("utf-8", errors="replace").strip()[:300]
+                raise LocalOnlyError("OLLAMA_UNAVAILABLE", f"{method} {path} answered HTTP {resp.status}: {why}")
             return json.loads(raw.decode("utf-8")) if raw.strip() else {}
         except (OSError, http.client.HTTPException, ValueError) as exc:
             raise LocalOnlyError("OLLAMA_UNAVAILABLE", f"{method} {path}: {exc.__class__.__name__}: {exc}") from exc
@@ -175,6 +176,9 @@ class OllamaHttp:
 
     def chat(self, payload: dict) -> dict:
         return self._call("POST", "/api/chat", payload, self._chat_timeout)
+
+    def tags(self) -> dict:
+        return self._call("GET", "/api/tags", None, self._timeout)
 
     def ps(self) -> dict:
         return self._call("GET", "/api/ps", None, self._timeout)

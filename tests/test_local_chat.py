@@ -19,10 +19,13 @@ HELLO = [{"role": "user", "content": "Oi, tudo bem?"}]
 
 
 class ChatOllama:
-    """/api/ps reflects what is loaded and where (size_vram); a chat loads the model on CPU unless told otherwise."""
+    """/api/ps reflects what is loaded and where (size_vram); a chat loads the model on CPU unless told otherwise.
+    ``digests`` and ``blobs`` say which names share a manifest digest or a weights file."""
 
     def __init__(self, *, loaded=None, reply=None, vram_on_load=0, context_length=NUM_CTX, evicts=(), show=None,
-                 endpoint="127.0.0.1:11434"):
+                 endpoint="127.0.0.1:11434", digests=None, blobs=None, ps_drop=(), chat_error=None):
+        self.digests, self.blobs, self.ps_drop = dict(digests or {}), dict(blobs or {}), ps_drop
+        self.chat_error = chat_error
         self.loaded = dict(loaded or {})            # name -> size_vram
         self.reply = reply if reply is not None else {"role": "assistant", "content": "Tudo bem!"}
         self.vram_on_load, self.context_length, self.evicts = vram_on_load, context_length, evicts
@@ -30,12 +33,23 @@ class ChatOllama:
         self.endpoint = endpoint
         self.calls: list[tuple[str, object]] = []
 
+    def digest(self, name):
+        return self.digests.get(name, DIGEST if name == MODEL else f"{name:0<64}"[:64])
+
     def show(self, model):
         self.calls.append(("show", model))
-        return self.show_doc
+        blob = self.blobs.get(model, f"C:/blobs/sha256-{self.digest(model)}")
+        return {**self.show_doc, "modelfile": f"# generated\nFROM {blob}\nPARAMETER x 1\n"}
+
+    def tags(self):
+        self.calls.append(("tags", None))
+        names = {MODEL, *self.loaded, *self.digests}
+        return {"models": [{"name": n, "model": n, "digest": self.digest(n)} for n in sorted(names)]}
 
     def chat(self, payload):
         self.calls.append(("chat", payload))
+        if self.chat_error:
+            raise self.chat_error
         for name in self.evicts:
             self.loaded.pop(name, None)
         self.loaded[payload["model"]] = self.vram_on_load
@@ -43,8 +57,10 @@ class ChatOllama:
 
     def ps(self):
         self.calls.append(("ps", None))
-        return {"models": [{"name": n, "model": n, "digest": DIGEST, "context_length": self.context_length,
-                            "size_vram": v, "size": 5_000_000_000} for n, v in sorted(self.loaded.items())]}
+        return {"models": [{k: x for k, x in {"name": n, "model": n, "digest": self.digest(n),
+                                              "context_length": self.context_length, "size_vram": v,
+                                              "size": 5_000_000_000}.items() if k not in self.ps_drop}
+                           for n, v in sorted(self.loaded.items())]}
 
     def unload(self, model):
         self.calls.append(("unload", model))
@@ -117,11 +133,56 @@ def test_the_same_model_already_on_the_cpu_is_reused(tmp_path):
     assert chat(tmp_path, ollama).reply("c1", HELLO)["status"] == "COMPLETED"
 
 
-def test_another_models_eviction_is_reported_not_hidden(tmp_path):                                        # (c)
+def test_another_models_eviction_is_reported_with_the_answer_not_instead_of_it(tmp_path):                # (c)
     ollama = ChatOllama(loaded={"qwen3:14b": 9_000_000_000}, evicts=("qwen3:14b",))
     rec = chat(tmp_path, ollama).reply("c1", HELLO)
-    assert rec["error"]["code"] == "OTHER_MODEL_EVICTED" and "qwen3:14b" in rec["error"]["message"]
+    assert rec["status"] == "COMPLETED" and rec["reply"]["content"] == "Tudo bem!"
+    assert rec["warnings"] == [{"code": "OTHER_MODEL_LEFT", "models": ["qwen3:14b"]}]
     assert rec["others_before"] == {"qwen3:14b": 9_000_000_000} and rec["others_after"] == {}
+
+
+@pytest.mark.parametrize("key", ["size_vram", "digest"])
+def test_a_ps_entry_without_a_field_is_typed_never_read_as_zero(tmp_path, key):                            # (b)(c)
+    ollama = ChatOllama(loaded={MODEL: 0}, ps_drop=(key,))
+    rec = chat(tmp_path, ollama).reply("c1", HELLO)
+    assert rec["error"]["code"] == "PS_INCOMPLETE" and not sent(ollama)
+
+
+@pytest.mark.parametrize("alias, kw", [
+    ("llama3.1:latest", {"digests": {"llama3.1:latest": DIGEST},                  # same manifest, other name;
+                         "blobs": {"llama3.1:latest": "C:/blobs/sha256-other"}}),        # caught by digest alone
+    ("meu:latest", {"blobs": {"meu:latest": f"C:/blobs/sha256-{DIGEST}"}}),        # a derived tag, same weights
+])
+def test_the_same_model_on_the_gpu_under_another_name_is_refused(tmp_path, alias, kw):                     # (c)
+    ollama = ChatOllama(loaded={alias: 6_000_000_000}, **kw)
+    rec = chat(tmp_path, ollama).reply("c1", HELLO)
+    assert rec["error"]["code"] == "CHAT_MODEL_ON_GPU" and alias in rec["error"]["message"] and not sent(ollama)
+    assert ollama.loaded == {alias: 6_000_000_000}
+
+
+def test_a_model_that_is_not_installed_is_typed(tmp_path):
+    class Empty(ChatOllama):
+        def tags(self):
+            return {"models": []}
+    rec = chat(tmp_path, Empty()).reply("c1", HELLO)
+    assert rec["error"]["code"] == "MODEL_NOT_INSTALLED"
+
+
+def test_a_history_larger_than_the_context_is_refused_never_truncated(tmp_path):
+    ollama = ChatOllama()
+    chat(tmp_path, ollama).reply("c1", HELLO)
+    assert sent(ollama)[0]["truncate"] is False
+    too_big = LocalOnlyError("OLLAMA_UNAVAILABLE", "POST /api/chat answered HTTP 400: request (812 tokens) "
+                                                   "exceeds the available context size (256 tokens)")
+    rec = chat(tmp_path, ChatOllama(chat_error=too_big)).reply("c2", HELLO)
+    assert rec["error"]["code"] == "CONTEXT_OVERFLOW" and "812 tokens" in rec["error"]["message"]
+
+
+def test_ipv6_loopback_is_accepted(tmp_path):
+    from agent_runtime.local_tool_loop import OllamaHttp
+    real = OllamaHttp("http://[::1]:11434")
+    assert real.endpoint == "[::1]:11434"
+    assert chat(tmp_path, ChatOllama(endpoint=real.endpoint)).reply("c1", HELLO)["status"] == "COMPLETED"
 
 
 def test_other_models_on_the_gpu_are_left_alone(tmp_path):                                               # (c)
@@ -170,3 +231,32 @@ def test_an_unreachable_ollama_is_typed(tmp_path):
             raise LocalOnlyError("OLLAMA_UNAVAILABLE", "GET /api/show: ConnectionRefusedError")
     rec = chat(tmp_path, Down()).reply("c1", HELLO)
     assert rec["error"]["code"] == "OLLAMA_UNAVAILABLE"
+
+
+def test_the_http_client_keeps_the_server_reason_of_a_refusal(monkeypatch):
+    import http.server
+    import threading
+
+    from agent_runtime.local_tool_loop import OllamaHttp
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"error":"request (812 tokens) exceeds the available context size (256 tokens)"}'
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(LocalOnlyError) as e:
+            OllamaHttp(f"http://127.0.0.1:{srv.server_port}").chat({"model": "m"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert "exceeds the available context size" in e.value.message

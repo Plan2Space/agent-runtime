@@ -9,12 +9,18 @@ Guards:
 - (b) the request asks for ``options.num_gpu = 0`` and ``/api/ps`` must then show ``size_vram`` 0 for the model; anything
   else is ``CHAT_NOT_ON_CPU``, with no retry and no unload (the copy on the GPU may not be ours to remove);
 - (c) the same model already on the GPU (another owner's) is refused before the chat (``CHAT_MODEL_ON_GPU``): asking it
-  with other options would make Ollama reload it and take the GPU from its owner. Nothing here ever unloads a model;
-  another model that disappears from ``/api/ps`` during the chat is reported (``OTHER_MODEL_EVICTED``), not hidden;
+  with other options would make Ollama reload it and take the GPU from its owner. "The same model" is the same name, the
+  same manifest digest or the same weights file (a derived tag). Nothing here ever unloads a model. This detects and
+  does not prevent: another model that disappears from ``/api/ps`` during the chat (evicted, or its ``keep_alive`` ran
+  out) comes back as a warning (``OTHER_MODEL_LEFT``) next to the answer;
+- a ``/api/ps`` entry without ``size_vram`` or ``digest`` is ``PS_INCOMPLETE``, never read as zero;
+- ``truncate: false``: a history larger than ``num_ctx`` is ``CONTEXT_OVERFLOW``, never cut in silence;
 - (d) LOCAL_ONLY: a literal loopback endpoint, a tagged non-cloud model name, ``/api/show`` with no remote host.
 
 Not guarded (declared): between the ``/api/ps`` check and the chat another owner can still load the same model on the
-GPU; Ollama then decides. The after-check reports it, but it cannot be undone from here.
+GPU; Ollama then decides. The after-check reports it, but it cannot be undone from here. There is no total deadline:
+``chat_timeout_s`` bounds each socket operation. The model stays in RAM (about its file size) for ``keep_alive``, and
+the tool loop using the same model reloads it on the GPU, so the next chat pays the cold start again.
 """
 from __future__ import annotations
 
@@ -46,8 +52,26 @@ def _check_messages(messages: Any) -> list[dict]:
     return out
 
 
-def _vram(models: dict) -> dict[str, int]:
-    return {str(m.get("name") or m.get("model")): int(m.get("size_vram") or 0) for m in models.get("models") or []}
+def _name(entry: dict) -> str:
+    return str(entry.get("name") or entry.get("model"))
+
+
+def _loaded(ps: dict) -> list[dict]:
+    """The ``/api/ps`` entries, each with a real ``size_vram`` and ``digest``: a missing field is never read as zero."""
+    entries = ps.get("models") or []
+    for m in entries:
+        vram, digest = m.get("size_vram"), m.get("digest")
+        if isinstance(vram, bool) or not isinstance(vram, int) or vram < 0 or not isinstance(digest, str) or not digest:
+            raise LocalOnlyError("PS_INCOMPLETE", f"/api/ps gives no usable size_vram and digest for {_name(m)}")
+    return entries
+
+
+def _weights(show: dict) -> str | None:
+    """The weights file of a model, from the ``FROM`` line of its generated Modelfile."""
+    for line in str(show.get("modelfile") or "").splitlines():
+        if line.startswith("FROM "):
+            return line[5:].strip() or None
+    return None
 
 
 class LocalChat:
@@ -74,7 +98,7 @@ class LocalChat:
         ``<record_dir>/<session_id>/chat-outcome.json`` (overwritten by the next answer of the same session)."""
         if not isinstance(session_id, str) or not _ID.match(session_id):
             raise ValueError(f"session id outside [A-Za-z0-9._-]{{1,80}}: {session_id!r}")
-        rec: dict[str, Any] = {
+        rec: dict[str, Any] = {"warnings": [],
             "schema": SCHEMA, "mode": "chat_cpu", "session_id": session_id, "status": "RUNNING", "error": None,
             "started_at": self._now().isoformat(), "finished_at": None, "gpu_lease": None,
             "model": {"name": self.model, "digest": None, "num_ctx": self.num_ctx, "context_length": None,
@@ -101,22 +125,41 @@ class LocalChat:
         show = self._call(self.ollama.show, self.model) or {}
         if show.get("remote_host") or show.get("remote_model"):
             raise LocalOnlyError("CLOUD_MODEL_REFUSED", f"Ollama serves {self.model} from a remote host")
-        before = _vram(self._call(self.ollama.ps) or {})
-        if before.get(self.model, 0) > 0:
-            raise LocalOnlyError("CHAT_MODEL_ON_GPU", f"{self.model} is on the GPU (another owner); asking it on the "
-                                                      "CPU would reload it and take the GPU from its owner")
-        rec["others_before"] = {k: v for k, v in before.items() if k != self.model}
-        answer = self._call(self.ollama.chat, {
-            "model": self.model, "stream": False, "messages": msgs, "keep_alive": self.keep_alive,
-            "options": {"num_ctx": self.num_ctx, "num_gpu": 0}}) or {}
-        after_doc = self._call(self.ollama.ps) or {}
-        after = _vram(after_doc)
-        rec["others_after"] = {k: v for k, v in after.items() if k != self.model}
-        mine = next((m for m in after_doc.get("models") or [] if self.model in (m.get("name"), m.get("model"))), None)
+        digest = next((m.get("digest") for m in (self._call(self.ollama.tags) or {}).get("models") or []
+                       if self.model in (m.get("name"), m.get("model"))), None)
+        if not digest:
+            raise LocalOnlyError("MODEL_NOT_INSTALLED", f"{self.model} is not in /api/tags")
+        weights = _weights(show)
+
+        def same(m: dict) -> bool:
+            if self.model in (m.get("name"), m.get("model")) or m.get("digest") == digest:
+                return True
+            return weights is not None and _weights(self._call(self.ollama.show, _name(m)) or {}) == weights
+
+        before = _loaded(self._call(self.ollama.ps) or {})
+        for m in before:
+            if m["size_vram"] > 0 and same(m):
+                raise LocalOnlyError("CHAT_MODEL_ON_GPU", f"{self.model} is on the GPU as {_name(m)} (another owner); "
+                                                          "asking it on the CPU would reload it and take the GPU")
+        rec["others_before"] = {_name(m): m["size_vram"] for m in before
+                                if _name(m) != self.model and m["digest"] != digest}
+        try:
+            answer = self._call(self.ollama.chat, {
+                "model": self.model, "stream": False, "messages": msgs, "keep_alive": self.keep_alive,
+                "truncate": False, "options": {"num_ctx": self.num_ctx, "num_gpu": 0}}) or {}
+        except LocalOnlyError as exc:
+            if "exceeds the available context size" in exc.message:
+                raise LocalOnlyError("CONTEXT_OVERFLOW", exc.message) from exc
+            raise
+        after = _loaded(self._call(self.ollama.ps) or {})
+        rec["others_after"] = {_name(m): m["size_vram"] for m in after
+                               if _name(m) != self.model and m["digest"] != digest}
+        mine = (next((m for m in after if self.model in (m.get("name"), m.get("model"))), None)
+                or next((m for m in after if m["digest"] == digest), None))
         if mine is None:
             raise LocalOnlyError("MODEL_NOT_LOADED", f"{self.model} is not in /api/ps after the chat")
         rec["model"].update(digest=mine.get("digest"), context_length=mine.get("context_length"),
-                            size_vram=int(mine.get("size_vram") or 0))
+                            size_vram=mine["size_vram"])
         if rec["model"]["size_vram"] != 0:
             raise LocalOnlyError("CHAT_NOT_ON_CPU", f"{self.model} holds {rec['model']['size_vram']} B of VRAM after a "
                                                     "num_gpu=0 chat; not unloaded (it may not be ours), no GPU retry")
@@ -124,8 +167,8 @@ class LocalChat:
             raise LocalOnlyError("CONTEXT_MISMATCH", f"asked num_ctx {self.num_ctx}, /api/ps shows "
                                                      f"{rec['model']['context_length']}")
         gone = sorted(set(rec["others_before"]) - set(rec["others_after"]))
-        if gone:
-            raise LocalOnlyError("OTHER_MODEL_EVICTED", f"left /api/ps during the chat: {gone}")
+        if gone:                    # detected, not prevented; it may only be its keep_alive running out
+            rec["warnings"].append({"code": "OTHER_MODEL_LEFT", "models": gone})
         message = answer.get("message") or {}
         if message.get("tool_calls"):
             raise LocalOnlyError("CHAT_TOOL_CALL_REFUSED", "the chat mode has no tools; the model called one")
