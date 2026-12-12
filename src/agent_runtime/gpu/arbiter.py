@@ -159,7 +159,7 @@ def _check_proven(r) -> None:
     """The arbiter does not trust the caller's PROVEN: it re-checks what the meter requires (peak.py)."""
     if r.verdict.value != "PROVEN":
         return
-    from .peak import MAX_GAP_S, MAX_PROBE_S, MIN_LOAD_SAMPLES, RECOVERY_TOLERANCE_MIB
+    from .peak import MAX_GAP_S, MAX_PROBE_S, MIN_LOAD_SAMPLES, RECOVERY_TOLERANCE_MIB, peak_floor_mib
     peak, delta, ceiling = r.peak_mib, r.peak_delta_mib, r.ceiling_mib
     pre, post = r.baseline_pre_mib, r.baseline_post_mib
     bases = [b for b in (pre, post) if b is not None]
@@ -188,6 +188,9 @@ def _check_proven(r) -> None:
                                  ("load_confirmed", not r.load_confirmed), ("workload_completed", not r.workload_completed),
                                  ("vram_recovered", not r.vram_recovered), ("baseline_pre_mib", r.baseline_pre_mib is None),
                                  ("baseline_post_mib", r.baseline_post_mib is None)) if bad]
+    floor = peak_floor_mib(r.key, r.load_mib)
+    if floor is None or delta is None or not delta >= floor:
+        problems.append("peak implausible for what was loaded")
     if problems:
         raise ValueError("a PROVEN record must satisfy the meter's conditions; failing: " + ", ".join(problems))
 

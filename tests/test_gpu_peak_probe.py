@@ -185,7 +185,7 @@ class Calls:
         return True
 
 
-PS_OK = [{"name": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "context_length": 4096, "size_vram": 1}]
+PS_OK = [{"name": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "context_length": 4096, "size": 2**30, "size_vram": 1}]
 
 
 def meter(src, clock, calls=None, advise=None, **kw):

@@ -14,6 +14,7 @@ from agent_runtime.gpu.telemetry import NS_PER_S
 
 OTHER_GPU = "GPU-11111111-1111-1111-1111-111111111111"
 CAP = 4096.0
+LOADED_BYTES = 6000 * 2**20                                   # what /api/ps would report: floor 4500 MiB
 
 
 class Clock:
@@ -55,40 +56,46 @@ def world(tmp_path):
     return arb, src, clock, events
 
 
-def prove(world, key, peaks=(7900.0, 8000.0, 7800.0)):
-    """Real probes of ``key`` through the arbiter and the meter: ``peaks`` are MiB over a 2300 MiB baseline."""
+def measure(world, key, delta, size=LOADED_BYTES):
+    """One real probe of ``key`` through the arbiter and the meter, ``delta`` MiB over a 2300 MiB baseline."""
     arb, src, clock, _ = world
-    n = len(arb.probe_approvals(key)) + 1
-    arb.approve_probe(key, approval_ref="APROVADO HIGH " + f"{n:x}".rjust(40, "0"), approved_by="t",
-                      max_attempts=10, cooldown_s=0)
-    for delta in peaks:
-        clock.ns += 10 * NS_PER_S
-        adm = arb.request("probe", "peak", 10000.0, 111, peak_probe=key)
-        assert adm.granted, adm.detail
-        meter = PeakMeter(src, clock, key, ceiling_mib=10000.0, max_s=300.0, cancel=lambda: True, unload=lambda: True)
-        for _ in range(5):
-            assert meter.observe_base()
-            clock.ns += NS_PER_S // 2
-        meter.start_load()
-        if isinstance(key, EngineKey):
-            assert meter.confirm_running(True)
-        else:
-            assert meter.confirm_loaded([{"name": key.model, "digest": key.digest, "context_length": key.num_ctx}])
-        src.used = 2300.0 + delta
-        for _ in range(12):
-            clock.ns += NS_PER_S // 2
-            assert meter.observe()
-        meter.workload_done()
-        meter.stop()
-        src.used = 2300.0
-        for _ in range(5):
-            clock.ns += NS_PER_S // 2
-            meter.observe_post()
-        record = meter.finish()
-        assert record.verdict is Verdict.PROVEN, record.detail
-        arb.record_peak(adm.lease, record)
-        arb.release(adm.lease)
+    if not arb.probe_approvals(key):
+        arb.approve_probe(key, approval_ref="APROVADO HIGH " + "f" * 40, approved_by="t", max_attempts=10,
+                          cooldown_s=0)
     clock.ns += 10 * NS_PER_S
+    adm = arb.request("probe", "peak", 10000.0, 111, peak_probe=key)
+    assert adm.granted, adm.detail
+    meter = PeakMeter(src, clock, key, ceiling_mib=10000.0, max_s=300.0, cancel=lambda: True, unload=lambda: True)
+    for _ in range(5):
+        assert meter.observe_base()
+        clock.ns += NS_PER_S // 2
+    meter.start_load()
+    if isinstance(key, EngineKey):
+        assert meter.confirm_running(True)
+    else:
+        entry = {"name": key.model, "digest": key.digest, "context_length": key.num_ctx}
+        assert meter.confirm_loaded([entry if size is None else {**entry, "size": size}])
+    src.used = 2300.0 + delta
+    for _ in range(12):
+        clock.ns += NS_PER_S // 2
+        assert meter.observe()
+    meter.workload_done()
+    meter.stop()
+    src.used = 2300.0
+    for _ in range(5):
+        clock.ns += NS_PER_S // 2
+        meter.observe_post()
+    return meter.finish(), adm.lease
+
+
+def prove(world, key, peaks=(7900.0, 8000.0, 7800.0)):
+    arb = world[0]
+    for delta in peaks:
+        record, lease = measure(world, key, delta)
+        assert record.verdict is Verdict.PROVEN, record.detail
+        arb.record_peak(lease, record)
+        arb.release(lease)
+    world[2].ns += 10 * NS_PER_S
 
 
 def ask(arb, mib, **kw):
@@ -207,3 +214,16 @@ def test_the_meter_confirms_each_key_only_its_own_way(world):
     engine = PeakMeter(src, clock, render_key(), ceiling_mib=9000.0, max_s=60.0, cancel=lambda: True,
                        unload=lambda: True)
     assert not engine.confirm_running(False) and engine.aborted
+
+
+@pytest.mark.parametrize("delta, size", [(3.0, LOADED_BYTES), (4000.0, LOADED_BYTES), (7900.0, None)])
+def test_a_peak_implausible_for_the_model_is_never_a_proof(world, delta, size):
+    record, lease = measure(world, model_key(), delta, size)
+    assert record.verdict is Verdict.INVALID, record.detail
+    with pytest.raises(ValueError, match="implausible"):
+        world[0].record_peak(lease, dataclasses.replace(record, verdict=Verdict.PROVEN))
+
+
+def test_an_engine_run_that_barely_touches_the_gpu_is_not_a_proof(world):
+    record, _ = measure(world, render_key(), 3.0, None)
+    assert record.verdict is Verdict.INVALID and "implausible" in record.detail
