@@ -35,6 +35,13 @@ class GpuRefused(Exception):
         return self.admission.retry_after_s
 
 
+def _settle(arbiter: GpuArbiter) -> None:
+    """A release, or a refusal, may leave a hold that no monitor is measuring: measure it from here (#126)."""
+    if hasattr(arbiter, "sample_if_held"):          # a duck-typed fake has nothing to sample
+        from .monitor import sample_while_held   # here: a process that only reads never loads the monitor
+        sample_while_held(arbiter)
+
+
 class SlotHandle:
     def __init__(self, arbiter: GpuArbiter, lease: Lease):
         self._arbiter = arbiter
@@ -98,6 +105,7 @@ def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *,
     admission = arbiter.request(owner, workload, vram_mib, pid or os.getpid(), peak_proven=peak_proven,
                                 isolated_benchmark=isolated_benchmark, **probe)
     if not admission.granted:
+        _settle(arbiter)
         raise GpuRefused(admission)
     handle = SlotHandle(arbiter, admission.lease)
     stop = threading.Event()
@@ -118,8 +126,10 @@ def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *,
             handle.released = arbiter.release(handle.lease)
         except Exception as exc:        # never let the release hide the error of the work itself
             handle.release_error = exc
+        _settle(arbiter)
         raise
     else:
         stop.set()
         thread.join(timeout=heartbeat_s + 5)
         handle.released = arbiter.release(handle.lease)
+        _settle(arbiter)
