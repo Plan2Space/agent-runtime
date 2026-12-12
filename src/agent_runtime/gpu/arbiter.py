@@ -113,7 +113,8 @@ CREATE TRIGGER IF NOT EXISTS gpu_peak_record_no_update BEFORE UPDATE ON gpu_peak
 CREATE TRIGGER IF NOT EXISTS gpu_peak_record_no_delete BEFORE DELETE ON gpu_peak_record
   BEGIN SELECT RAISE(ABORT, 'gpu_peak_record is append-only'); END;
 """
-_ADDED_COLUMNS = (("gpu_lease", "pid_start", "INTEGER"), ("gpu_lease", "probe_key", "TEXT"), ("gpu_hold", "recovered_since_ns", "INTEGER"),
+_ADDED_COLUMNS = (("gpu_lease", "pid_start", "INTEGER"), ("gpu_lease", "probe_key", "TEXT"),
+                  ("gpu_probe_attempt", "approval_id", "INTEGER"), ("gpu_hold", "recovered_since_ns", "INTEGER"),
                   ("gpu_hold", "last_ok_ns", "INTEGER"))
 
 
@@ -165,13 +166,17 @@ def _check_proven(r) -> None:
     problems = [n for n, bad in (("samples", r.samples < MIN_LOAD_SAMPLES),
                                  ("peak_mib", peak is None or not _finite(peak) or peak <= 0),
                                  ("ceiling_mib", not _finite(ceiling) or ceiling <= 0),
-                                 ("peak_delta_mib", delta is None or not _finite(delta) or not 0 < delta <= ceiling),
+                                 ("peak_delta_mib", delta is None or not _finite(delta) or not delta > 0),
+                                 # the ceiling bounds what the meter watches (peak - pre baseline); the recorded delta
+                                 # can exceed it by the tolerated dip or by a lower post baseline
+                                 ("peak - baseline_pre vs ceiling", peak is None or r.baseline_pre_mib is None
+                                  or not peak - r.baseline_pre_mib <= ceiling),
                                  # low = min(pre, post, lowest load sample): at or below both baselines, and never more
                                  # than the dip tolerance below them (a deeper dip is INVALID)
                                  ("peak - delta vs baselines", low is None or not bases or low > min(bases) + 1e-6
                                   or low < min(bases) - RECOVERY_TOLERANCE_MIB - 1e-6),
-                                 ("duration_s", not _finite(r.duration_s) or not 0 < r.duration_s <= MAX_PROBE_S),
-                                 ("max_gap_s", not _finite(r.max_gap_s) or not 0 <= r.max_gap_s <= MAX_GAP_S),
+                                 ("duration_s", not 0 < r.duration_s <= MAX_PROBE_S),           # NaN and inf fail the range too
+                                 ("max_gap_s", not 0 <= r.max_gap_s <= MAX_GAP_S),
                                  ("load_confirmed", not r.load_confirmed), ("workload_completed", not r.workload_completed),
                                  ("vram_recovered", not r.vram_recovered), ("baseline_pre_mib", r.baseline_pre_mib is None),
                                  ("baseline_post_mib", r.baseline_post_mib is None)) if bad]
@@ -502,11 +507,14 @@ class GpuArbiter:
         if used >= ok["max_attempts"]:
             return None, f"peak probe {kid[:12]} already used its {ok['max_attempts']} attempts under {ok['approval_ref']}", None
         last = db.execute("SELECT MAX(granted_wall_ns) AS t FROM gpu_probe_attempt WHERE key_id=?", (kid,)).fetchone()["t"]
-        if last is not None and ok["cooldown_s"] > 0:  # from the last attempt under ANY approval of this key
+        # the cooldown is the LARGEST of all approvals of this key (a new approval cannot lower it) and runs from the
+        # last attempt under any of them
+        cool = db.execute("SELECT MAX(cooldown_s) AS c FROM gpu_probe_approval WHERE key_id=?", (kid,)).fetchone()["c"]
+        if last is not None and cool > 0:
             # a wall clock pulled back (NTP) never makes the wait longer than the cooldown itself
-            wait = min(ok["cooldown_s"], ok["cooldown_s"] - (wall - last) / NS_PER_S)
+            wait = min(cool, cool - (wall - last) / NS_PER_S)
             if wait > 0:
-                return None, f"peak probe {kid[:12]} is cooling down: {wait:.0f} s left of {ok['cooldown_s']:.0f}", wait
+                return None, f"peak probe {kid[:12]} is cooling down: {wait:.0f} s left of {cool:.0f}", wait
         return ok["id"], None, None
 
     def _decide(self, db, owner, workload, vram_mib, pid, started, peak_proven, isolated, sample, now, events,
@@ -695,7 +703,7 @@ class GpuArbiter:
             row = self._current(db, lease, now)
             if row is None or row["probe_key"] != record.key.id():
                 raise PermissionError("record_peak needs the live peak-probe lease of this same key")
-            if record.ceiling_mib > row["vram_mib"]:
+            if record.verdict.value == "PROVEN" and record.ceiling_mib > row["vram_mib"]:
                 raise ValueError(f"ceiling {record.ceiling_mib:.0f} MiB is above the lease's {row['vram_mib']:.0f} MiB: "
                                  "the probe's ceiling is what its lease asked for")
             if record.verdict.value == "PROVEN" and record.duration_s > (now - row["granted_ns"]) / NS_PER_S + 1.0:

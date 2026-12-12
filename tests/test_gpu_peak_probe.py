@@ -12,6 +12,7 @@ peak measured without an unbounded admission, and without a probe that measured 
   fields; a proven peak needs 3 PROVEN repetitions of the same key, is the largest of them, and expires.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -724,6 +725,70 @@ def test_a_later_oom_revokes_even_when_the_wall_clock_went_back(world):         
     base(m, src, clock)
     m.start_load()
     m.confirm_loaded(PS_OK)
+    m.oom("CUDA error: out of memory")
+    arb.record_peak(adm.lease, m.finish(), run_id="oom")
+    assert arb.proven_peak(key()) is None
+
+
+# ------------------------------------------------------------------------------------------------ review round 4
+def test_a_legitimate_proven_with_a_dip_may_record_a_delta_above_the_ceiling(world):            # M1
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)                                            # ceiling 9000, base 2300
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    assert load(m, src, clock, [1800.0] + [4000.0] * 4 + [11300.0] + [6000.0] * 5)   # 11300 - 2300 = 9000: at the ceiling
+    m.workload_done()
+    m.stop()
+    base(m, src, clock, post=True)
+    rec = m.finish()
+    assert rec.verdict is Verdict.PROVEN and rec.peak_delta_mib == 9500.0    # 11300 - 1800 > the 9000 ceiling
+    arb.record_peak(lease, rec, run_id="dip")                             # the meter's own rule, so it is accepted
+
+
+def test_a_new_approval_cannot_lower_the_cooldown(world):                                       # M2
+    arb, _, clock, _ = world
+    approve(arb, max_attempts=10, cooldown_s=900)
+    arb.release(probe(arb).lease)
+    approve(arb, max_attempts=10, cooldown_s=0, ref="APROVADO HIGH " + "f" * 40)
+    clock.advance(10)
+    again = probe(arb)
+    assert not again.granted and "cooling down" in again.detail
+
+
+def test_a_wall_clock_pulled_back_waits_exactly_the_cooldown(world):                            # L1, NTP limit
+    arb, _, clock, _ = world
+    approve(arb, max_attempts=10, cooldown_s=900)
+    arb.release(probe(arb).lease)
+    clock.wall_offset -= 86400 * NS_PER_S                                 # a day back
+    again = probe(arb)
+    assert not again.granted and again.retry_after_s == pytest.approx(900.0)
+
+
+@pytest.mark.parametrize("bad, name", [
+    ({"peak_mib": None}, "peak_mib"), ({"peak_mib": float("inf")}, "peak_mib"),
+    ({"ceiling_mib": 0.0}, "ceiling_mib"),
+    ({"peak_mib": 11400.0, "peak_delta_mib": 9100.0}, "peak - baseline_pre vs ceiling"),
+    ({"peak_delta_mib": 9200.0}, "peak - delta vs baselines"),             # low 1700 < 2300 - 512
+    ({"duration_s": 601.0}, "duration_s"), ({"duration_s": float("nan")}, "duration_s"),
+    ({"max_gap_s": 2.5}, "max_gap_s")])
+def test_each_proven_check_names_itself(world, bad, name):                                       # L1
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    with pytest.raises(ValueError, match=re.escape(name)):
+        arb.record_peak(lease, rec.__class__(**{**rec.__dict__, **bad}), run_id="r1")
+
+
+def test_an_oom_with_a_ceiling_above_the_lease_is_still_recorded_and_revokes(world):           # L3
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    approve(arb, max_attempts=1, cooldown_s=0, ref="APROVADO HIGH " + "9" * 40)
+    adm = probe(arb)
+    m = meter(src, clock, ceiling_mib=12000.0)                            # the caller declared more than it leased
+    base(m, src, clock)
+    m.start_load()
     m.oom("CUDA error: out of memory")
     arb.record_peak(adm.lease, m.finish(), run_id="oom")
     assert arb.proven_peak(key()) is None
