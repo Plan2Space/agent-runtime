@@ -27,6 +27,7 @@ own PID; this module never ends a process it did not start). The lease sizes are
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -37,21 +38,26 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import urlsplit
 
+from .agents.tools import _SECRET_ENV, scrubbed_env
 from .durable_file import write_durable
 from .gpu import GpuArbiter, GpuRefused, SlotHandle, gpu_slot
+from .gpu_job import lease_span_id
+from .local_gate import _kill_tree
 
 SCHEMA = "p2s.local_tool_loop.v1"
 TOOLS = ("build_room", "render_room")
-LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_PORT = 11434
 MAX_CAMERAS = 2
 _ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
-_CLOUD_ENV = re.compile(r"^(ANTHROPIC|CLAUDE|OPENAI|AZURE_OPENAI|GEMINI|GOOGLE_API|MISTRAL|COHERE|GROQ|TOGETHER|"
-                        r"OPENROUTER|DEEPSEEK|XAI|PERPLEXITY)_|_API_KEY$", re.IGNORECASE)
+# the engine subprocess gets agents.tools' allowlist (system variables only, never credential-shaped) plus what the
+# engine, SketchUp and V-Ray read: P2S_* (P2S_VRAY_EXE), VRAY*/SKETCHUP* (licence, paths), CUDA_*/NVIDIA_* and the
+# Windows identity variables. Everything else (provider keys, proxies, OLLAMA_HOST, PYTHONPATH, GH_TOKEN...) is dropped.
+_ENGINE_ENV = re.compile(r"^(P2S_|VRAY|SKETCHUP|CUDA_|NVIDIA_)|^(ALLUSERSPROFILE|USERNAME|USERDOMAIN|COMPUTERNAME|"
+                         r"PUBLIC|PROCESSOR_IDENTIFIER|PROCESSOR_LEVEL|PROCESSOR_REVISION)$", re.IGNORECASE)
 _BUILD_KEYS = frozenset({"fixture_path"})
 _RENDER_KEYS = frozenset({"render_spec", "skp", "cameras"})
 _DRIVER_KEYS = frozenset({"out_dir", "run_id", "slot", "request_id", "parent_run_id", "requested_by"})
@@ -68,16 +74,18 @@ class LocalOnlyError(Exception):
 
 # ------------------------------------------------------------------------------------------------ guards
 def check_endpoint(url: str) -> tuple[str, int]:
-    """``http://`` on 127.0.0.1, localhost or ::1, with no user, path, query or fragment."""
+    """``http://`` on a LITERAL loopback IP (127.0.0.0/8 or ::1), with no user, path, query or fragment. A name such
+    as ``localhost`` is refused: it goes through the resolver (hosts file, DNS), which this module does not trust."""
     parts = urlsplit(url)
     try:
         port = parts.port or DEFAULT_PORT
+        ip = ipaddress.ip_address(parts.hostname or "")
     except ValueError as exc:
-        raise LocalOnlyError("NON_LOOPBACK_ENDPOINT", f"bad port in {url!r}") from exc
-    if (parts.scheme != "http" or parts.username is not None or parts.password is not None
-            or parts.hostname not in LOOPBACK or parts.path not in ("", "/") or parts.query or parts.fragment):
-        raise LocalOnlyError("NON_LOOPBACK_ENDPOINT", f"only http on {sorted(LOOPBACK)} with no path: {url!r}")
-    return parts.hostname, port
+        raise LocalOnlyError("NON_LOOPBACK_ENDPOINT", f"only a literal loopback IP: {url!r}") from exc
+    if (parts.scheme != "http" or parts.username is not None or parts.password is not None or not ip.is_loopback
+            or parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise LocalOnlyError("NON_LOOPBACK_ENDPOINT", f"only http on a loopback IP with no path: {url!r}")
+    return str(ip), port
 
 
 def check_model_name(name: str) -> None:
@@ -86,6 +94,9 @@ def check_model_name(name: str) -> None:
     tag = low.rsplit(":", 1)[1] if ":" in low else ""
     if not low or tag == "cloud" or tag.endswith("-cloud") or low.endswith("-cloud"):
         raise LocalOnlyError("CLOUD_MODEL_REFUSED", f"{name!r} is not a local model")
+    if not tag:
+        # /api/ps names a model with its tag; without one, "not in /api/ps" could never be told from "unloaded"
+        raise ValueError(f"model {name!r} needs an explicit tag (e.g. {name}:latest)")
 
 
 # ------------------------------------------------------------------------------------------------ plans
@@ -180,29 +191,29 @@ class EngineCli:
     ``p2s_engine.run`` and ``p2s_engine.render``. Each prints one JSON document; that document is the answer."""
 
     def __init__(self, engine_root: Path, *, python: str | None = None,
-                 runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                 runner: Callable[..., subprocess.CompletedProcess] | None = None,
                  environ: Mapping[str, str] | None = None, tools_timeout_s: float = 120.0,
                  build_timeout_s: float = 1800.0, render_timeout_s: float = 3600.0):
         self.root = Path(engine_root)
         default = self.root / ".venv" / "Scripts" / "python.exe"
         self.python = python or str(default)
-        self._run = runner
+        self._run = runner or run_engine
         self._environ = os.environ if environ is None else environ
         self._timeouts = {"tools": tools_timeout_s, "build": build_timeout_s, "render": render_timeout_s}
         self.env_removed = 0
 
     def _env(self) -> dict[str, str]:
-        env = {k: v for k, v in self._environ.items() if not _CLOUD_ENV.search(k)}
-        self.env_removed = len(self._environ) - len(env)
+        env = scrubbed_env(source=self._environ)
+        env.update({k: v for k, v in self._environ.items() if _ENGINE_ENV.search(k) and not _SECRET_ENV.search(k)})
+        self.env_removed = sum(1 for k in self._environ if k not in env)
         return env
 
     def _invoke(self, kind: str, argv: list[str]) -> dict:
         try:
-            done = self._run(argv, cwd=self.root, env=self._env(), timeout=self._timeouts[kind], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", shell=False, check=False,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            done = self._run(argv, cwd=self.root, env=self._env(), timeout=self._timeouts[kind])
         except subprocess.TimeoutExpired as exc:
-            raise LocalOnlyError("ENGINE_TIMEOUT", f"{kind} took more than {self._timeouts[kind]:.0f} s") from exc
+            raise LocalOnlyError("ENGINE_TIMEOUT", f"{kind} took more than {self._timeouts[kind]:.0f} s; its process "
+                                                   "tree was killed") from exc
         except (OSError, subprocess.SubprocessError) as exc:
             raise LocalOnlyError("ENGINE_FAILED", f"{kind} did not start: {exc.__class__.__name__}") from exc
         try:
@@ -227,6 +238,22 @@ class EngineCli:
                                        "--run-id", run_id, "--cameras", *cameras, "--slot", slot,
                                        "--parent-run-id", parent_run_id,
                                        "--requested-by-json", json.dumps(requested_by, sort_keys=True)])
+
+
+def run_engine(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> subprocess.CompletedProcess:
+    """One engine subprocess, no shell. On timeout its WHOLE process tree is killed (``local_gate._kill_tree``:
+    ``taskkill /T``), so a SketchUp or V-Ray it started is gone before the caller releases the GPU lease. Every
+    process ended here was started by this call."""
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", shell=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p)
+            p.communicate()
+            raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
 def tools_digest(tools: list[dict]) -> str:
@@ -298,7 +325,7 @@ class LocalToolLoop:
         rec["leases"].append(entry)
         with stack:
             yield slot
-            entry["lost"] = slot.lost
+            entry["lost"] = slot.lost or not slot.still_valid()     # fencing AFTER the work too: lost or taken over
 
     @staticmethod
     def _fence(slot: SlotHandle, what: str) -> None:
@@ -404,12 +431,16 @@ class LocalToolLoop:
             raise LocalOnlyError("FIXTURE_NOT_ALLOWED", f"{fixture!r} is not an allowed fixture")
         return plan
 
-    def _render_plan(self, args: dict, builds: dict[Path, dict]) -> tuple[dict, list[str]]:
+    def _render_plan(self, args: dict, builds: dict[str, dict]) -> tuple[dict, list[str]]:
         skp = args.get("skp")
         if not isinstance(skp, str) or not skp:
             raise LocalOnlyError("INVALID_ARGUMENTS", "skp is required")
-        path = Path(skp) if Path(skp).is_absolute() else self.root / skp
-        build = builds.get(path.resolve())
+        # string comparison only: a path the model wrote is never handed to the filesystem (a UNC path would open SMB
+        # to any host before the allowlist), so absolute, drive, UNC and ".." are refused as text
+        win = PureWindowsPath(skp)
+        if win.drive or win.root or skp.startswith(("/", "\\")) or ".." in PurePosixPath(skp.replace("\\", "/")).parts:
+            raise LocalOnlyError("RUN_NOT_RENDERABLE", f"{skp!r}: only the engine-relative .skp of this session's build")
+        build = builds.get(_norm(skp))
         if build is None:
             raise LocalOnlyError("RUN_NOT_RENDERABLE", f"{skp!r} is not the .skp of a passing build of this session")
         plan: FixturePlan = build["plan"]
@@ -417,8 +448,8 @@ class LocalToolLoop:
         if plan.render_spec is None or not isinstance(spec, str) or _norm(spec) != _norm(plan.render_spec):
             raise LocalOnlyError("RENDER_SPEC_NOT_ALLOWED", f"{spec!r} is not the render spec of {plan.ref}")
         cams = args.get("cameras")
-        if (not isinstance(cams, list) or not 1 <= len(cams) <= MAX_CAMERAS or len(set(map(str, cams))) != len(cams)
-                or not set(cams) <= set(plan.cameras)):
+        if (not isinstance(cams, list) or not all(isinstance(c, str) for c in cams) or not 1 <= len(cams) <= MAX_CAMERAS
+                or len(set(cams)) != len(cams) or not set(cams) <= set(plan.cameras)):
             raise LocalOnlyError("CAMERA_NOT_ALLOWED",
                                  f"{cams!r}: 1 to {MAX_CAMERAS} distinct cameras of {list(plan.cameras)}")
         return build, [str(c) for c in cams]
@@ -486,7 +517,7 @@ class LocalToolLoop:
         show = self._ollama(rec, self.ollama.show, self.model) or {}
         if show.get("remote_host") or show.get("remote_model"):
             raise LocalOnlyError("CLOUD_MODEL_REFUSED", f"Ollama serves {self.model} from a remote host")
-        builds: dict[Path, dict] = {}
+        builds: dict[str, dict] = {}
         last: dict | None = None
         for n, template in enumerate(prompts, 1):
             prompt = template
@@ -512,7 +543,7 @@ class LocalToolLoop:
                 self._check_result("build", res)
                 skp = self._skp_of(res)
                 last = {"plan": plan, "run_id": res.get("run_id", run_id), "skp_rel": self._rel(skp)}
-                builds[skp] = last
+                builds[last["skp_rel"]] = last
                 rec["fixture"] = plan.as_dict()
             else:
                 turn["overridden"] = self._split(args, _RENDER_KEYS)
@@ -523,7 +554,7 @@ class LocalToolLoop:
                     lease = slot.lease
                     res = self.engine.render(
                         render_spec=plan.render_spec, skp=build["skp_rel"], out_dir=out_dir, run_id=run_id,
-                        cameras=cams, slot=f"gpu_lease:{lease.gpu_uuid}:{lease.token}", parent_run_id=build["run_id"],
+                        cameras=cams, slot=lease_span_id(lease), parent_run_id=build["run_id"],
                         requested_by={"provider": "ollama", "model_id": self.model,
                                       "model_digest": rec["model"]["digest"]})
                 turn["engine"] = res

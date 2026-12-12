@@ -96,8 +96,12 @@ class FakeEngine:
         return {"status": "OK", "tools": self._tools, "digest": self._digest or digest_of(self._tools),
                 "engine": {"repo": "Plan2Space/sketchup-mcp-next", "commit": "c" * 40, "dirty": False}}
 
+    on_build = None
+
     def build(self, fixture, out_dir, run_id):
         self.calls.append(("build", {"fixture": fixture, "out_dir": out_dir, "run_id": run_id}))
+        if self.on_build:
+            self.on_build()
         run_dir = Path(out_dir) / run_id
         run_dir.mkdir(parents=True)
         (run_dir / "room.skp").write_bytes(b"skp")
@@ -248,22 +252,27 @@ def test_a_model_that_ollama_reports_as_remote_is_refused(arb, engine_root, tmp_
 
 @pytest.mark.parametrize("url", ["http://10.0.0.5:11434", "https://127.0.0.1:11434", "http://user@127.0.0.1:11434",
                                  "http://example.com:11434", "http://127.0.0.1:11434/v1", "ftp://127.0.0.1",
-                                 "http://127.0.0.2:11434", "http://localhost.example.com:11434"])
+                                 "http://localhost:11434", "http://localhost.example.com:11434", "http://0.0.0.0:11434"])
 def test_a_non_loopback_endpoint_is_refused(url):
     with pytest.raises(LocalOnlyError) as e:
         check_endpoint(url)
     assert e.value.code == "NON_LOOPBACK_ENDPOINT"
 
 
-@pytest.mark.parametrize("url, host", [("http://127.0.0.1:11434", "127.0.0.1"), ("http://localhost:11434", "localhost"),
+@pytest.mark.parametrize("url, host", [("http://127.0.0.1:11434", "127.0.0.1"), ("http://127.0.0.2:11434", "127.0.0.2"),
                                        ("http://[::1]:11434", "::1"), ("http://127.0.0.1:11434/", "127.0.0.1")])
 def test_loopback_endpoints_are_accepted(url, host):
     assert check_endpoint(url) == (host, 11434)
 
 
-@pytest.mark.parametrize("name", ["llama3.1:8b", "qwen3:14b", "llama3.1"])
+@pytest.mark.parametrize("name", ["llama3.1:8b", "qwen3:14b", "llama3.1:latest"])
 def test_local_model_names_pass(name):
     check_model_name(name)
+
+
+def test_a_model_without_a_tag_is_refused_so_an_unload_cannot_be_confirmed_by_a_name_mismatch():
+    with pytest.raises(ValueError, match="explicit tag"):
+        check_model_name("llama3.1")
 
 
 def test_ollama_down_is_a_typed_error_without_fallback(arb, engine_root, tmp_path):
@@ -460,16 +469,19 @@ class Runner:
 
 
 def test_engine_cli_builds_through_the_model_channel(tmp_path):
-    environ = {"OPENAI_API_KEY": "x", "ANTHROPIC_BASE_URL": "x", "PATH_LIKE_SAFE": "kept"}
+    environ = {"OPENAI_API_KEY": "x", "ANTHROPIC_BASE_URL": "x", "PATH": "kept", "P2S_VRAY_EXE": "kept",
+               "VRAY_AUTH_CLIENT_FILE_PATH": "kept", "PYTHONPATH": "x", "HTTPS_PROXY": "x", "OLLAMA_HOST": "x",
+               "GH_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "VRAY_LICENSE_TOKEN": "x", "HF_TOKEN": "x"}
     run = Runner()
     cli = EngineCli(tmp_path, python="py.exe", runner=run, build_timeout_s=11.0, environ=environ)
     assert cli.build(FIXTURE, str(tmp_path / "runs"), "r1") == {"status": "OK"}
     argv, kw = run.calls[0]
     assert argv == ["py.exe", "-m", "p2s_engine.run", FIXTURE, "--out-dir", str(tmp_path / "runs"), "--run-id", "r1",
                     "--via", "tool-cli"]
-    assert kw["cwd"] == tmp_path and kw["timeout"] == 11.0 and kw["shell"] is False
-    assert "OPENAI_API_KEY" not in kw["env"] and "ANTHROPIC_BASE_URL" not in kw["env"]
-    assert kw["env"]["PATH_LIKE_SAFE"] == "kept" and cli.env_removed == 2
+    assert kw["cwd"] == tmp_path and kw["timeout"] == 11.0
+    kept = {k for k, v in environ.items() if v == "kept"}
+    assert kept <= set(kw["env"]) and not (set(environ) - kept) & set(kw["env"])
+    assert cli.env_removed == len(environ) - len(kept)
 
 
 def test_engine_cli_renders_in_request_mode(tmp_path):
@@ -593,3 +605,86 @@ def test_the_cli_refuses_to_run_without_an_arbiter(tmp_path, capsys):
 def test_the_default_fixture_matches_the_engine_sample_spec():
     (plan,) = ltl.DEFAULT_FIXTURES
     assert plan.cameras == ("amostra_perspectiva", "amostra_lateral") and plan.render_spec.endswith(".render.json")
+
+
+# ------------------------------------------------------------------------------------------------------- review of #124
+@pytest.mark.parametrize("skp", ["\\\\attacker\\share\\room.skp", "//attacker/share/room.skp", "C:/x/room.skp",
+                                 "C:room.skp", "/abs/room.skp", "runs/../runs/s1-t1-build/room.skp"])
+def test_a_skp_path_the_model_writes_never_reaches_the_filesystem(arb, engine_root, tmp_path, monkeypatch, skp):  # M1
+    real_resolve = Path.resolve
+
+    def guarded(self, *a, **kw):
+        assert "attacker" not in str(self) and "abs" not in str(self) and not str(self).startswith("C:\\x"), self
+        return real_resolve(self, *a, **kw)
+    monkeypatch.setattr(Path, "resolve", guarded)
+    reply = call("render_room", render_spec=SPEC, skp=skp, cameras=list(CAMS), slot="s")
+    rec, engine = render_session(arb, engine_root, tmp_path, reply)
+    assert rec["error"]["code"] == "RUN_NOT_RENDERABLE"
+    assert [n for n, _ in engine.calls] == ["tools", "build"]
+
+
+def test_a_lease_taken_over_during_the_build_fails_the_turn(arb, engine_root, tmp_path, monkeypatch):     # M2
+    engine = FakeEngine(engine_root)
+    engine.on_build = lambda: monkeypatch.setattr(arb, "validate", lambda lease: False)
+    lp, _ = loop(arb, engine_root, tmp_path, SkpAware(happy_replies()), engine=engine)
+    rec = lp.run_session("s1", [BUILD, RENDER])
+    assert rec["error"]["code"] == "LEASE_LOST" and rec["leases"][1]["lost"] is True
+    assert [n for n, _ in engine.calls] == ["tools", "build"]
+
+
+def test_the_build_runs_inside_its_own_sketchup_lease(arb, engine_root, tmp_path):                        # B7
+    engine = FakeEngine(engine_root)
+    held = []
+    engine.on_build = lambda: held.append(arb.status()["lease"]["workload"])
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]), engine=engine)
+    assert lp.run_session("s1", [BUILD])["status"] == "COMPLETED" and held == ["sketchup"]
+
+
+def test_an_engine_that_fails_inside_the_lease_releases_it_and_is_typed(arb, engine_root, tmp_path):     # B7
+    engine = FakeEngine(engine_root)
+
+    def boom():
+        raise LocalOnlyError("ENGINE_TIMEOUT", "build took too long; its process tree was killed")
+    engine.on_build = boom
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]), engine=engine)
+    rec = lp.run_session("s1", [BUILD])
+    assert rec["error"]["code"] == "ENGINE_TIMEOUT" and arb.status()["lease"] is None
+    assert [lease["workload"] for lease in rec["leases"]] == ["ollama", "sketchup"]
+
+
+@pytest.mark.parametrize("cams", [[{"a": 1}], [1, 2], ["amostra_lateral", None]])
+def test_a_camera_that_is_not_a_string_is_not_allowed(arb, engine_root, tmp_path, cams):                   # B4
+    reply = call("render_room", render_spec=SPEC, skp="{skp}", cameras=cams, slot="s")
+    rec, _ = render_session(arb, engine_root, tmp_path, reply)
+    assert rec["error"]["code"] == "CAMERA_NOT_ALLOWED"
+
+
+def test_an_engine_timeout_kills_the_whole_process_tree(tmp_path):                                         # M2
+    import sys
+    pidfile = tmp_path / "grandchild.pid"
+    code = ("import subprocess,sys,time;"
+            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
+            f"open(r'{pidfile}','w').write(str(c.pid));time.sleep(120)")
+    with pytest.raises(subprocess.TimeoutExpired):
+        ltl.run_engine([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=3.0)
+    pid = int(pidfile.read_text())
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+    assert str(pid) not in out                                            # the grandchild (a SketchUp, say) is gone too
+
+
+@pytest.mark.parametrize("flag, proven", [([], False), (["--peak-proven"], True)])
+def test_the_cli_declares_no_proven_peak_unless_asked(tmp_path, monkeypatch, flag, proven):              # B7
+    seen = {}
+
+    class Capture:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+        def run_session(self, sid, prompts):
+            return {"status": "COMPLETED", "error": None}
+    monkeypatch.setattr(ltl, "LocalToolLoop", Capture)
+    monkeypatch.setattr("agent_runtime.local_gate.open_arbiter", lambda db: (object(), ""))
+    rc = ltl.main(["--session", "s1", "--prompt", "x", "--engine-root", str(tmp_path), "--record-dir", str(tmp_path),
+                   "--model", MODEL, "--num-ctx", "8192", "--gpu-arbiter-db", "x", "--lease-ollama", "6000",
+                   "--lease-build", "3000", "--lease-render", "9000", "--lease-basis", "estimate", *flag])
+    assert rc == 0 and seen["leases"].peak_proven is proven
