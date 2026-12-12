@@ -1,21 +1,28 @@
-"""Peak probe (GPU-SAFETY amendment, Fase 1 FA-08): how a model whose VRAM peak is not proven (a 14B) gets its peak
-measured without an unbounded admission.
+"""Peak probe (GPU-SAFETY amendment GPU-R17, Fase 1 FA-08): how a model whose VRAM peak is not proven (a 14B) gets its
+peak measured without an unbounded admission, and without a probe that measured nothing passing as a proven peak.
 
-- the probe is admitted above the isolated cap ONLY on an idle GPU (nothing else in VRAM beyond the desktop), with
-  every other admission rule intact (thermal, telemetry, profile, lease, hold, free VRAM minus reserve and margin);
-- the meter samples NVML under the same lease, aborts and unloads (keep_alive 0) the moment the measured delta crosses
-  the declared ceiling, on lost telemetry and on overtime, and never touches a thermal or power setting;
-- the record carries model, digest, num_ctx, workload, baseline, peak, ceiling, duration and verdict; only a PROVEN
-  record is returned as a proven peak.
+- admission: a probe needs a NAMED approval for exactly its key (model, digest, num_ctx, workload hash, driver, Ollama
+  version, flash-attn, KV type, num_parallel, num_batch), checked by the arbiter, with attempts and a cooldown; on top
+  of that, an idle GPU and every other admission rule;
+- the meter: baseline before AND after the load, load confirmed by /api/ps, workload completed, minimum samples, a
+  positive delta; anything else is FAILED, INVALID or OOM, never PROVEN. It aborts (cancel -> unload) over the
+  ceiling, on lost telemetry or a sample gap (also from an independent watchdog), on overtime, at 78 C or when the
+  arbiter advises stop, and has no thermal or power control of its own;
+- the record: written only under the live probe lease of that key (fencing), append-only (triggers), with the R13
+  fields; a proven peak needs 3 PROVEN repetitions of the same key, is the largest of them, and expires.
 """
+
+from pathlib import Path
 
 import pytest
 
-from agent_runtime.gpu.arbiter import REASON_EXTERNAL, REASON_MEMORY, GpuArbiter
+from agent_runtime.gpu.arbiter import REASON_EXTERNAL, REASON_MEMORY, REASON_PROBE, GpuArbiter
 from agent_runtime.gpu.fake import FAKE_UUID, make_sample
-from agent_runtime.gpu.peak import PeakMeter, Verdict
+from agent_runtime.gpu.peak import MAX_PROBE_S, PeakMeter, ProbeKey, Verdict
 from agent_runtime.gpu.policy import REASON_THERMAL
 from agent_runtime.gpu.telemetry import NS_PER_S, invalid_sample
+
+APPROVAL = "APROVADO HIGH " + "a" * 40
 
 
 class Clock:
@@ -43,6 +50,14 @@ class Source:
         return s.__class__(**{**s.__dict__, "util_gpu_pct": self.util})
 
 
+def key(**kw) -> ProbeKey:
+    args = {"model": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "num_ctx": 4096, "workload_sha256": "c" * 64,
+            "driver": "610.88", "ollama_version": "0.13.0", "flash_attn": False, "kv_cache_type": "f16",
+            "num_parallel": 1, "num_batch": 512}
+    args.update(kw)
+    return ProbeKey(**args)
+
+
 @pytest.fixture
 def world(tmp_path):
     clock, src, events = Clock(), Source(), []
@@ -51,27 +66,69 @@ def world(tmp_path):
     return arb, src, clock, events
 
 
-def probe(arb, vram=10000.0, **kw):                                         # <= 14003 free - 2048 - 1024 (ECO)
-    return arb.request("f1a-peak", "ollama+sketchup", vram, 111, peak_probe=True, **kw)
+def probe(arb, vram=10000.0, k=None, **kw):                                 # <= 14003 free - 2048 - 1024 (ECO)
+    return arb.request("f1a-peak", "ollama-inference", vram, 111, peak_probe=k or key(), **kw)
+
+
+def approve(arb, k=None, **kw):
+    arb.approve_probe(k or key(), approval_ref=APPROVAL, approved_by="felipe", **kw)
 
 
 # ------------------------------------------------------------------------------------------------ admission
-def test_a_peak_probe_is_admitted_above_the_isolated_cap_on_an_idle_gpu(world):
+def test_a_peak_probe_is_admitted_above_the_isolated_cap_on_an_idle_gpu_with_its_approval(world):
     arb, _, _, events = world
+    approve(arb)
     adm = probe(arb)
     assert adm.granted, adm.detail
     granted = [d for n, d in events if n == "GPU_LEASE_GRANTED"][-1]
-    assert granted["peak_probe"] is True and granted["isolated_benchmark"] is False
+    assert granted["peak_probe"] == key().id() and granted["isolated_benchmark"] is False
+
+
+def test_a_peak_probe_without_a_named_approval_for_its_exact_key_is_refused(world):
+    arb, _, _, _ = world
+    adm = probe(arb)
+    assert not adm.granted and REASON_PROBE in adm.reasons and "approval" in adm.detail
+    approve(arb, key(num_ctx=8192))                                       # approval for another key
+    adm = probe(arb)
+    assert not adm.granted and REASON_PROBE in adm.reasons
+
+
+def test_an_approval_must_name_a_high_approval_on_a_sha40(world):
+    arb, _, _, _ = world
+    for ref in ("ok", "APROVADO MEDIUM " + "a" * 40, "APROVADO HIGH abc"):
+        with pytest.raises(ValueError):
+            arb.approve_probe(key(), approval_ref=ref, approved_by="felipe")
+    with pytest.raises(ValueError):
+        arb.approve_probe(key(), approval_ref=APPROVAL, approved_by="")
+
+
+def test_a_peak_probe_obeys_its_cooldown_and_attempt_limit(world):
+    arb, _, clock, _ = world
+    approve(arb, max_attempts=2, cooldown_s=900)
+    first = probe(arb)
+    assert first.granted
+    arb.release(first.lease)
+    clock.advance(60)
+    again = probe(arb)
+    assert not again.granted and REASON_PROBE in again.reasons and again.retry_after_s == pytest.approx(840)
+    clock.advance(900)
+    second = probe(arb)
+    assert second.granted, second.detail
+    arb.release(second.lease)
+    clock.advance(1000)
+    third = probe(arb)
+    assert not third.granted and "2 attempts" in third.detail
 
 
 def test_an_unproven_peak_without_a_probe_is_still_capped(world):
     arb, _, _, _ = world
-    adm = arb.request("f1a-peak", "ollama+sketchup", 11000.0, 111, peak_proven=False, isolated_benchmark=True)
+    adm = arb.request("f1a-peak", "ollama-inference", 11000.0, 111, peak_proven=False, isolated_benchmark=True)
     assert not adm.granted and REASON_MEMORY in adm.reasons
 
 
 def test_a_peak_probe_is_refused_when_something_else_is_already_in_vram(world):
     arb, src, _, _ = world
+    approve(arb)
     src.used = 6500.0                                                     # someone else's model resident, no lease
     adm = probe(arb, vram=7000.0)
     assert not adm.granted and REASON_MEMORY in adm.reasons and "idle" in adm.detail
@@ -79,6 +136,7 @@ def test_a_peak_probe_is_refused_when_something_else_is_already_in_vram(world):
 
 def test_a_peak_probe_is_refused_when_the_gpu_is_busy(world):
     arb, src, _, _ = world
+    approve(arb)
     src.util = 95.0
     adm = probe(arb)
     assert not adm.granted and REASON_EXTERNAL in adm.reasons
@@ -86,6 +144,7 @@ def test_a_peak_probe_is_refused_when_the_gpu_is_busy(world):
 
 def test_a_peak_probe_obeys_the_thermal_policy(world):
     arb, src, _, _ = world
+    approve(arb)
     src.temp = 85.0
     adm = probe(arb)
     assert not adm.granted and REASON_THERMAL in adm.reasons
@@ -93,81 +152,363 @@ def test_a_peak_probe_obeys_the_thermal_policy(world):
 
 def test_a_peak_probe_never_asks_more_than_free_minus_reserve_and_margin(world):
     arb, _, _, _ = world
+    approve(arb)
     adm = probe(arb, vram=13500.0)                                       # 14003 free - 2048 reserve - 1024 margin
     assert not adm.granted and REASON_MEMORY in adm.reasons
 
 
 # ------------------------------------------------------------------------------------------------ meter
-def meter(src, clock, unloads, **kw):
-    args = {"model": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "num_ctx": 8192, "workload": "ollama+sketchup",
-            "ceiling_mib": 9000.0, "baseline_mib": 2300.0, "max_s": 600.0}
+class Calls:
+    def __init__(self):
+        self.log = []
+
+    def cancel(self):
+        self.log.append("cancel")
+        return True
+
+    def unload(self):
+        self.log.append("unload")
+        return True
+
+
+PS_OK = [{"name": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "context_length": 4096, "size_vram": 1}]
+
+
+def meter(src, clock, calls=None, advise=None, **kw):
+    calls = calls or Calls()
+    args = {"ceiling_mib": 9000.0, "max_s": 300.0}
     args.update(kw)
-    return PeakMeter(src, clock, unload=lambda: unloads.append(1) or True, **args)
+    return PeakMeter(src, clock, key(), cancel=calls.cancel, unload=calls.unload, advise=advise, **args)
 
 
-def test_the_meter_records_a_proven_peak_with_model_digest_ctx_and_duration(world):
-    _, src, clock, _ = world
-    unloads = []
-    m = meter(src, clock, unloads)
-    for used in (4000.0, 9800.0, 10900.0, 8000.0):
+def base(m, src, clock, used=2300.0, n=5, post=False):
+    for _ in range(n):
         src.used = used
-        assert m.observe() is True
+        assert (m.observe_post() if post else m.observe_base()) is True
         clock.advance(0.5)
-    rec = m.finish()
-    assert rec.verdict is Verdict.PROVEN and rec.peak_mib == 10900.0 and rec.peak_delta_mib == 8600.0
-    assert (rec.model, rec.num_ctx, rec.workload, rec.ceiling_mib) == ("qwen3:14b", 8192, "ollama+sketchup", 9000.0)
-    assert rec.digest.startswith("bdbd181c") and rec.duration_s == pytest.approx(2.0) and rec.samples == 4
-    assert unloads == []                                                  # a clean probe unloads in the caller's finally
 
 
-def test_the_meter_aborts_and_unloads_once_when_the_ceiling_is_crossed(world):
+def load(m, src, clock, values):
+    for used in values:
+        src.used = used
+        if not m.observe():
+            return False
+        clock.advance(0.5)
+    return True
+
+
+def clean_probe(src, clock, peak=10900.0, post=2300.0, calls=None):
+    m = meter(src, clock, calls)
+    base(m, src, clock)
+    m.start_load()
+    assert m.confirm_loaded(PS_OK)
+    assert load(m, src, clock, [4000.0] * 4 + [9800.0, peak, 8000.0] + [6000.0] * 4)
+    m.workload_done()
+    m.stop()
+    base(m, src, clock, used=post, post=True)
+    return m.finish()
+
+
+def test_a_clean_probe_is_proven_with_the_delta_over_the_lowest_baseline(world):
     _, src, clock, _ = world
-    unloads = []
-    m = meter(src, clock, unloads)
-    src.used = 11400.0                                                    # +9100 over the 2300 baseline > 9000
-    assert m.observe() is False
-    assert m.observe() is False                                           # stays aborted, unloads only once
+    calls = Calls()
+    rec = clean_probe(src, clock, calls=calls)
+    assert rec.verdict is Verdict.PROVEN, rec.detail
+    assert rec.peak_mib == 10900.0 and rec.peak_delta_mib == 8600.0 and rec.samples == 11
+    assert rec.vram_recovered is True and calls.log == ["unload"]         # a clean end unloads, nothing to cancel
+    assert rec.key == key() and rec.max_step_mib == pytest.approx(5800.0)
+
+
+def test_post_baseline_lower_than_pre_raises_the_delta(world):
+    _, src, clock, _ = world
+    rec = clean_probe(src, clock, post=2000.0)                            # the desktop gave memory back meanwhile
+    assert rec.verdict is Verdict.PROVEN and rec.peak_delta_mib == 8900.0
+
+
+def test_a_probe_with_no_load_samples_is_failed_not_proven(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    m.workload_done()
+    m.stop()
+    base(m, src, clock, post=True)
     rec = m.finish()
-    assert rec.verdict is Verdict.ABORTED_OVER_CEILING and unloads == [1] and rec.peak_delta_mib == 9100.0
+    assert rec.verdict is Verdict.FAILED and "samples" in rec.detail
+
+
+def test_a_probe_whose_model_load_was_not_confirmed_is_failed(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    assert m.confirm_loaded([]) is False
+    assert m.finish().verdict is Verdict.FAILED
+
+
+def test_a_probe_with_another_digest_or_context_loaded_is_failed(world):
+    _, src, clock, _ = world
+    for ps in ([{**PS_OK[0], "digest": "f" * 64}], [{**PS_OK[0], "context_length": 2048}]):
+        m = meter(src, clock)
+        base(m, src, clock)
+        m.start_load()
+        assert m.confirm_loaded(ps) is False
+        rec = m.finish()
+        assert rec.verdict is Verdict.FAILED and "/api/ps" in rec.detail
+
+
+def test_a_probe_whose_workload_did_not_complete_is_failed(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    load(m, src, clock, [9000.0] * 12)
+    m.stop()
+    base(m, src, clock, post=True)
+    rec = m.finish()
+    assert rec.verdict is Verdict.FAILED and "workload" in rec.detail
+
+
+def test_a_probe_with_a_non_positive_delta_is_failed(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    assert load(m, src, clock, [2300.0] * 12)                             # /api/ps said loaded, VRAM never moved
+    m.workload_done()
+    m.stop()
+    base(m, src, clock, post=True)
+    rec = m.finish()
+    assert rec.verdict is Verdict.FAILED and "non-positive" in rec.detail
+
+
+def test_vram_that_does_not_come_back_after_the_load_invalidates_the_probe(world):
+    _, src, clock, _ = world
+    rec = clean_probe(src, clock, post=3400.0)                             # > 512 MiB over the pre baseline
+    assert rec.verdict is Verdict.INVALID and rec.vram_recovered is False
+
+
+def test_vram_below_the_baseline_during_the_load_aborts_as_invalid(world):
+    _, src, clock, _ = world
+    calls = Calls()
+    m = meter(src, clock, calls)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    assert load(m, src, clock, [5000.0, 1500.0]) is False                   # something else released memory
+    assert m.finish().verdict is Verdict.INVALID and calls.log == ["cancel", "unload"]
+
+
+def test_an_unsteady_pre_baseline_is_invalid(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    for used in (2300.0, 2300.0, 3100.0, 2300.0, 2300.0):
+        src.used = used
+        m.observe_base()
+        clock.advance(0.5)
+    with pytest.raises(RuntimeError):
+        m.start_load()
+    assert m.finish().verdict is Verdict.INVALID
+
+
+def test_an_oom_is_its_own_verdict(world):
+    _, src, clock, _ = world
+    calls = Calls()
+    m = meter(src, clock, calls)
+    base(m, src, clock)
+    m.start_load()
+    m.confirm_loaded(PS_OK)
+    m.oom("CUDA error: out of memory")
+    assert m.finish().verdict is Verdict.OOM and calls.log == ["cancel", "unload"]
+
+
+def test_the_meter_aborts_cancel_then_unload_when_the_ceiling_is_crossed(world):
+    _, src, clock, _ = world
+    calls = Calls()
+    m = meter(src, clock, calls)
+    base(m, src, clock)
+    m.start_load()
+    assert load(m, src, clock, [11400.0]) is False                         # +9100 over the 2300 baseline > 9000
+    assert m.observe() is False                                           # stays aborted, cancels/unloads only once
+    rec = m.finish()
+    assert rec.verdict is Verdict.ABORTED_OVER_CEILING and calls.log == ["cancel", "unload"]
 
 
 def test_the_meter_aborts_on_lost_telemetry(world):
     _, src, clock, _ = world
-    unloads = []
-    m = meter(src, clock, unloads)
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
     src.invalid = True
     assert m.observe() is False
-    assert m.finish().verdict is Verdict.ABORTED_TELEMETRY and unloads == [1]
+    assert m.finish().verdict is Verdict.ABORTED_TELEMETRY
+
+
+def test_a_gap_between_samples_aborts_as_lost_telemetry(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    assert load(m, src, clock, [5000.0])
+    clock.advance(3.0)                                                    # > 2 s without a sample
+    assert m.observe() is False
+    assert m.finish().verdict is Verdict.ABORTED_TELEMETRY
+
+
+def test_the_watchdog_aborts_without_any_sample(world):
+    _, src, clock, _ = world
+    calls = Calls()
+    m = meter(src, clock, calls, max_s=10.0)
+    base(m, src, clock)
+    m.start_load()
+    clock.advance(1.0)
+    assert m.watchdog() is True
+    clock.advance(2.5)                                                    # the sampler thread is stuck
+    assert m.watchdog() is False and calls.log == ["cancel", "unload"]
+    assert m.finish().verdict is Verdict.ABORTED_TELEMETRY
 
 
 def test_the_meter_aborts_on_overtime(world):
     _, src, clock, _ = world
-    unloads = []
-    m = meter(src, clock, unloads, max_s=10.0)
-    src.used = 5000.0
-    assert m.observe() is True
-    clock.advance(11.0)
+    m = meter(src, clock, max_s=10.0)
+    base(m, src, clock)
+    m.start_load()
+    for _ in range(25):                                                   # 12.5 s > 10 s
+        if not load(m, src, clock, [5000.0]):
+            break
+    assert m.finish().verdict is Verdict.ABORTED_TIMEOUT
+
+
+def test_the_meter_stops_at_78_degrees(world):
+    _, src, clock, _ = world
+    m = meter(src, clock)
+    base(m, src, clock)
+    m.start_load()
+    src.temp = 78.0
     assert m.observe() is False
-    assert m.finish().verdict is Verdict.ABORTED_TIMEOUT and unloads == [1]
+    assert m.finish().verdict is Verdict.ABORTED_THERMAL
+
+
+def test_the_meter_stops_when_the_arbiter_advises_it(world):
+    from agent_runtime.gpu.arbiter import Advice
+    _, src, clock, _ = world
+    stop = Advice(True, True, True, (REASON_THERMAL,), "82 C")
+    m = meter(src, clock, advise=lambda: stop)
+    base(m, src, clock)
+    m.start_load()
+    assert m.observe() is False
+    assert m.finish().verdict is Verdict.ABORTED_THERMAL
+
+
+def test_the_probe_duration_has_a_hard_maximum(world):
+    _, src, clock, _ = world
+    with pytest.raises(ValueError):
+        meter(src, clock, max_s=MAX_PROBE_S + 1)
 
 
 def test_the_meter_has_no_thermal_or_power_control():
-    forbidden = ("power_limit", "set_power", "clock", "fan", "persistence", "nvmlDeviceSet")
-    names = [n for n in dir(PeakMeter) if not n.startswith("__")]
-    assert not [n for n in names if any(f in n.lower() for f in forbidden)]
+    text = (Path(__file__).parents[1] / "src" / "agent_runtime" / "gpu" / "peak.py").read_text(encoding="utf-8")
+    for forbidden in ("nvmlDeviceSet", "PowerManagementLimit", "ApplicationsClock", "FanSpeed", "nvidia-smi -pl"):
+        assert forbidden not in text
+
+
+def test_the_key_id_changes_with_every_field():
+    ids = {key().id()}
+    for field, value in (("model", "x"), ("digest", "d" * 64), ("num_ctx", 8192), ("workload_sha256", "e" * 64),
+                         ("driver", "611.00"), ("ollama_version", "0.14.0"), ("flash_attn", True),
+                         ("kv_cache_type", "q8_0"), ("num_parallel", 2), ("num_batch", 256)):
+        ids.add(key(**{field: value}).id())
+    assert len(ids) == 11
 
 
 # ------------------------------------------------------------------------------------------------ record
-def test_only_a_proven_record_is_a_proven_peak(world):
+def granted_probe(arb):
+    approve(arb)
+    adm = probe(arb)
+    assert adm.granted, adm.detail
+    return adm.lease
+
+
+def test_a_record_needs_the_live_probe_lease_of_its_key(world):
     arb, src, clock, _ = world
-    m = meter(src, clock, [])
-    src.used = 10000.0
-    m.observe()
-    arb.record_peak(m.finish())
-    bad = meter(src, clock, [], num_ctx=16384)
-    src.used = 12000.0
-    bad.observe()
-    arb.record_peak(bad.finish())
-    assert arb.proven_peak("qwen3:14b", "bdbd181c" + "0" * 56, 8192, "ollama+sketchup") == 7700.0
-    assert arb.proven_peak("qwen3:14b", "bdbd181c" + "0" * 56, 16384, "ollama+sketchup") is None
-    assert arb.proven_peak("qwen3:14b", "other-digest", 8192, "ollama+sketchup") is None
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    other = rec.__class__(**{**rec.__dict__, "key": key(num_ctx=8192)})
+    with pytest.raises(PermissionError):
+        arb.record_peak(lease, other)
+    arb.record_peak(lease, rec, run_id="r1")
+    arb.release(lease)
+    with pytest.raises(PermissionError):
+        arb.record_peak(lease, rec, run_id="r1")                          # released: fenced out
+
+
+def test_a_normal_lease_cannot_record_a_peak(world):
+    arb, src, clock, _ = world
+    adm = arb.request("f1a", "ollama-inference", 3000.0, 111, isolated_benchmark=True)
+    assert adm.granted
+    with pytest.raises(PermissionError):
+        arb.record_peak(adm.lease, clean_probe(src, clock), run_id="r1")
+
+
+def test_records_are_append_only_and_keep_the_r13_fields(world):
+    import sqlite3
+    arb, src, clock, _ = world
+    lease = granted_probe(arb)
+    rec = clean_probe(src, clock)
+    arb.record_peak(lease, rec, run_id="r1")
+    rows = arb.peak_records(key())
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["run_id"] == "r1" and row["owner"] == "f1a-peak" and row["token"] == lease.token
+    assert row["gpu_uuid"] == FAKE_UUID and row["profile"] == "ECO" and row["verdict"] == "PROVEN"
+    assert row["vram_recovered"] == 1 and row["detail"] is not None
+    with sqlite3.connect(arb.path) as db:
+        for sql in ("UPDATE gpu_peak_record SET verdict='X'", "DELETE FROM gpu_peak_record"):
+            with pytest.raises(sqlite3.DatabaseError):
+                db.execute(sql)
+
+
+def records(arb, src, clock, peaks):
+    approve(arb, max_attempts=len(peaks), cooldown_s=0)
+    for p in peaks:
+        adm = probe(arb)
+        assert adm.granted, adm.detail
+        arb.record_peak(adm.lease, clean_probe(src, clock, peak=p), run_id=f"r{p}")
+        arb.release(adm.lease)
+        clock.advance(1)
+
+
+def test_a_proven_peak_needs_three_proven_repetitions_and_is_the_largest(world):
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 11100.0])
+    assert arb.proven_peak(key()) is None                                  # only 2 PROVEN
+    records(arb, src, clock, [10800.0])
+    assert arb.proven_peak(key()) == pytest.approx(8800.0)                 # 11100 - 2300
+    assert arb.proven_peak(key(driver="611.00")) is None
+
+
+def test_an_aborted_probe_is_never_a_proven_peak(world):
+    arb, src, clock, _ = world
+    approve(arb, max_attempts=5, cooldown_s=0)
+    for _ in range(3):
+        adm = probe(arb)
+        m = meter(src, clock)
+        base(m, src, clock)
+        m.start_load()
+        load(m, src, clock, [11400.0])
+        arb.record_peak(adm.lease, m.finish(), run_id="x")
+        arb.release(adm.lease)
+        src.used = 2300.0                                                 # the fake GPU drops the unloaded model
+        clock.advance(1)
+    assert arb.proven_peak(key()) is None
+
+
+def test_a_proven_peak_expires(world):
+    arb, src, clock, _ = world
+    records(arb, src, clock, [10900.0, 10900.0, 10900.0])
+    assert arb.proven_peak(key()) is not None
+    clock.advance(31 * 86400)
+    assert arb.proven_peak(key()) is None

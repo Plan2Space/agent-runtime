@@ -27,14 +27,18 @@ from __future__ import annotations
 import enum
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:                     # type hints only: a read-only peek must not load more modules
+    from .peak import PeakRecord, ProbeKey
 from .policy import REASON_TELEMETRY, Decision, ThermalPolicy
 from .procs import boot_epoch_s, pid_alive, process_start_time
 from .telemetry import NS_PER_S, GpuSample, Quality, TelemetrySource
@@ -43,6 +47,7 @@ REASON_WAIT = "GPU_WAIT"
 REASON_MEMORY = "GPU_MEMORY_PRESSURE"
 REASON_EXTERNAL = "GPU_EXTERNAL_BUSY"
 REASON_LEASE_LOST = "GPU_LEASE_LOST"
+REASON_PROBE = "GPU_PROBE_NOT_ALLOWED"
 
 DEFAULT_RESERVE_MIB = 2048.0
 OOM_BASE_S = 30.0
@@ -54,6 +59,9 @@ ISOLATED_CAP_MIB = 4096.0    # an unproven job may only run as a small, isolated
 # a peak probe (FA-08) measures an unproven peak above the cap, but only on an idle GPU: nothing in VRAM beyond the
 # desktop, i.e. at most the reserve plus this slack. Every other admission rule still applies.
 PROBE_IDLE_SLACK_MIB = 1024.0
+PROBE_APPROVAL_RE = re.compile(r"APROVADO HIGH [0-9a-f]{40}")
+PROVEN_REPEATS = 3           # a proven peak is the largest of at least 3 PROVEN probes of the same key
+PEAK_TTL_S = 30 * 86400.0    # and expires; a new driver or Ollama version is a new key anyway
 BOOT_TOLERANCE_S = 30.0      # the boot time is derived from the wall clock, which jitters
 MAX_PID = 2**32 - 1
 WAITER_TTL_S = 3600.0
@@ -88,12 +96,23 @@ CREATE TABLE IF NOT EXISTS gpu_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS gpu_oom (workload TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gpu_waiters (owner TEXT NOT NULL, workload TEXT NOT NULL, since_ns INTEGER NOT NULL,
   reason TEXT NOT NULL, PRIMARY KEY (owner, workload));
-CREATE TABLE IF NOT EXISTS gpu_peak (
-  model TEXT NOT NULL, digest TEXT NOT NULL, num_ctx INTEGER NOT NULL, workload TEXT NOT NULL, verdict TEXT NOT NULL,
-  baseline_mib REAL NOT NULL, peak_mib REAL, peak_delta_mib REAL, ceiling_mib REAL NOT NULL, duration_s REAL NOT NULL,
-  samples INTEGER NOT NULL, max_temp_c REAL, measured_ns INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gpu_probe_approval (key_id TEXT PRIMARY KEY, key_json TEXT NOT NULL,
+  approval_ref TEXT NOT NULL, approved_by TEXT NOT NULL, max_attempts INTEGER NOT NULL, cooldown_s REAL NOT NULL,
+  created_ns INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gpu_probe_attempt (key_id TEXT NOT NULL, owner TEXT NOT NULL, token INTEGER NOT NULL,
+  granted_ns INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gpu_peak_record (
+  key_id TEXT NOT NULL, key_json TEXT NOT NULL, run_id TEXT, gpu_uuid TEXT NOT NULL, owner TEXT NOT NULL,
+  token INTEGER NOT NULL, profile TEXT NOT NULL, verdict TEXT NOT NULL, detail TEXT, baseline_pre_mib REAL,
+  baseline_post_mib REAL, peak_mib REAL, peak_delta_mib REAL, ceiling_mib REAL NOT NULL, duration_s REAL NOT NULL,
+  samples INTEGER NOT NULL, max_gap_s REAL NOT NULL, max_step_mib REAL, max_temp_c REAL, load_confirmed INTEGER NOT NULL,
+  workload_completed INTEGER NOT NULL, vram_recovered INTEGER NOT NULL, measured_ns INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS gpu_peak_record_no_update BEFORE UPDATE ON gpu_peak_record
+  BEGIN SELECT RAISE(ABORT, 'gpu_peak_record is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS gpu_peak_record_no_delete BEFORE DELETE ON gpu_peak_record
+  BEGIN SELECT RAISE(ABORT, 'gpu_peak_record is append-only'); END;
 """
-_ADDED_COLUMNS = (("gpu_lease", "pid_start", "INTEGER"), ("gpu_hold", "recovered_since_ns", "INTEGER"),
+_ADDED_COLUMNS = (("gpu_lease", "pid_start", "INTEGER"), ("gpu_lease", "probe_key", "TEXT"), ("gpu_hold", "recovered_since_ns", "INTEGER"),
                   ("gpu_hold", "last_ok_ns", "INTEGER"))
 
 
@@ -417,7 +436,9 @@ class GpuArbiter:
     # ---- admission ------------------------------------------------------------------------------------
 
     def request(self, owner: str, workload: str, vram_mib: float, pid: int, *, peak_proven: bool = False,
-                isolated_benchmark: bool = False, peak_probe: bool = False) -> Admission:
+                isolated_benchmark: bool = False, peak_probe: ProbeKey | None = None) -> Admission:
+        """``peak_proven=True`` is still the caller's declaration: nothing here checks it against ``proven_peak()``
+        yet (GPU-R17 is not enforcement of production leases). ``peak_probe`` is the key of an approved peak probe."""
         if not owner or not workload or not isinstance(pid, int) or not (0 < pid <= MAX_PID):
             raise ValueError("owner, workload and a pid between 1 and 2**32-1 are required")
         if not _finite(vram_mib) or vram_mib <= 0:
@@ -439,8 +460,24 @@ class GpuArbiter:
         events.append(("GPU_ADMISSION_REFUSED", {"owner": owner, "workload": workload, "reasons": list(reasons), "detail": detail}))
         return Admission(False, None, tuple(reasons), detail, retry_after_s)
 
+    def _probe_refusal(self, db, key, now) -> tuple[str, float | None] | None:
+        kid = key.id()
+        ok = db.execute("SELECT * FROM gpu_probe_approval WHERE key_id=?", (kid,)).fetchone()
+        if ok is None:
+            return (f"no named approval for this peak probe key {kid[:12]} ({key.model}, ctx {key.num_ctx}): "
+                    "approve_probe() with an APROVADO HIGH first", None)
+        rows = db.execute("SELECT granted_ns FROM gpu_probe_attempt WHERE key_id=? AND granted_ns>=? ORDER BY granted_ns",
+                          (kid, ok["created_ns"])).fetchall()
+        if len(rows) >= ok["max_attempts"]:
+            return f"peak probe {kid[:12]} already used its {ok['max_attempts']} attempts under {ok['approval_ref']}", None
+        if rows:
+            wait = ok["cooldown_s"] - (now - rows[-1]["granted_ns"]) / NS_PER_S
+            if wait > 0:
+                return f"peak probe {kid[:12]} is cooling down: {wait:.0f} s left of {ok['cooldown_s']:.0f}", wait
+        return None
+
     def _decide(self, db, owner, workload, vram_mib, pid, started, peak_proven, isolated, sample, now, events,
-                probe=False) -> Admission:
+                probe=None) -> Admission:
         profile = self._profile(db)
         margin, busy_above = _RULES[profile]
         if profile is Profile.GAMING:
@@ -486,8 +523,11 @@ class GpuArbiter:
         if sample.util_gpu_pct > busy_above:
             return self._refuse(db, owner, workload, now, (REASON_EXTERNAL,),
                                 f"GPU at {sample.util_gpu_pct:.0f} % with no lease of ours (limit {busy_above:.0f} % in {profile.value})", events)
-        probe = bool(probe and not peak_proven)
-        if probe:
+        probe = probe if probe is not None and not peak_proven else None
+        if probe is not None:
+            refused = self._probe_refusal(db, probe, now)
+            if refused is not None:
+                return self._refuse(db, owner, workload, now, (REASON_PROBE,), refused[0], events, refused[1])
             idle_max = self._reserve + PROBE_IDLE_SLACK_MIB
             if sample.vram_used_mib > idle_max:
                 return self._refuse(db, owner, workload, now, (REASON_MEMORY,),
@@ -507,9 +547,12 @@ class GpuArbiter:
         token = (db.execute("SELECT token FROM gpu_fence WHERE gpu_uuid=?", (gpu,)).fetchone() or {"token": 0})["token"] + 1
         db.execute("INSERT INTO gpu_fence(gpu_uuid,token) VALUES(?,?) ON CONFLICT(gpu_uuid) DO UPDATE SET token=excluded.token", (gpu, token))
         lease = Lease(gpu, owner, token, workload, vram_mib, pid, now, now + self._lease_ns)
-        db.execute("INSERT INTO gpu_lease(gpu_uuid,owner,token,workload,vram_mib,used_at_grant_mib,pid,granted_ns,expires_ns,pid_start) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                   (gpu, owner, token, workload, vram_mib, sample.vram_used_mib, pid, now, lease.expires_ns, started))
+        probe_id = None if probe is None else probe.id()
+        db.execute("INSERT INTO gpu_lease(gpu_uuid,owner,token,workload,vram_mib,used_at_grant_mib,pid,granted_ns,expires_ns,pid_start,"
+                   "probe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (gpu, owner, token, workload, vram_mib, sample.vram_used_mib, pid, now, lease.expires_ns, started, probe_id))
+        if probe_id is not None:
+            db.execute("INSERT INTO gpu_probe_attempt(key_id,owner,token,granted_ns) VALUES(?,?,?,?)", (probe_id, owner, token, now))
         waiter = db.execute("SELECT since_ns FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload)).fetchone()
         db.execute("DELETE FROM gpu_waiters WHERE owner=? AND workload=?", (owner, workload))
         if waiter is not None and now >= waiter["since_ns"]:          # a waiter that finally got the GPU: the wait was MEASURED (monotonic)
@@ -517,8 +560,8 @@ class GpuArbiter:
                                                     "token": token, "waited_s": (now - waiter["since_ns"]) / NS_PER_S}))
         events.append(("GPU_LEASE_GRANTED", {"gpu": gpu, "owner": owner, "workload": workload, "token": token, "vram_mib": vram_mib,
                                              "profile": profile.value, "temp_c": sample.temp_c,
-                                             "isolated_benchmark": bool(isolated and not peak_proven and not probe),
-                                             "peak_probe": probe}))
+                                             "isolated_benchmark": bool(isolated and not peak_proven and probe is None),
+                                             "peak_probe": probe_id}))
         return Admission(True, lease, (), f"granted token {token}")
 
     # ---- lease life -----------------------------------------------------------------------------------
@@ -580,27 +623,70 @@ class GpuArbiter:
         self._emit(events)
         return Released(True, recovered, detail + f"; the GPU stays on hold for {self._settle_ns / NS_PER_S:.0f} s of steady VRAM")
 
-    # ---- measured peaks (FA-08) -----------------------------------------------------------------------
+    @property
+    def path(self) -> str:
+        return self._path
 
-    def record_peak(self, record) -> None:
-        """Keep the record of a peak probe (``peak.PeakRecord``), PROVEN or aborted. Append-only."""
-        with self._mutex, self._tx() as db:
-            db.execute("INSERT INTO gpu_peak(model,digest,num_ctx,workload,verdict,baseline_mib,peak_mib,peak_delta_mib,"
-                       "ceiling_mib,duration_s,samples,max_temp_c,measured_ns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (record.model, record.digest, record.num_ctx, record.workload, record.verdict.value,
-                        record.baseline_mib, record.peak_mib, record.peak_delta_mib, record.ceiling_mib, record.duration_s,
-                        record.samples, record.max_temp_c, self._clock()))
-        self._emit([("GPU_PEAK_RECORDED", {"model": record.model, "digest": record.digest, "num_ctx": record.num_ctx,
-                                            "workload": record.workload, "verdict": record.verdict.value,
-                                            "peak_delta_mib": record.peak_delta_mib, "duration_s": record.duration_s})])
+    # ---- measured peaks (GPU-R17) ----------------------------------------------------------------------
 
-    def proven_peak(self, model: str, digest: str, num_ctx: int, workload: str) -> float | None:
-        """Largest PROVEN peak delta (MiB) for exactly this model, digest, context and workload; None if never proven.
-        An aborted probe is never a proven peak."""
+    def approve_probe(self, key: ProbeKey, *, approval_ref: str, approved_by: str, max_attempts: int = 3,
+                      cooldown_s: float = 900.0) -> None:
+        """Record the named approval of one peak probe key. ``approval_ref`` is the literal ``APROVADO HIGH <sha40>``.
+        The arbiter checks that an approval exists for exactly the key it is asked to admit; it does not
+        authenticate who wrote it (the same limit as any APROVADO on a PR)."""
+        if not PROBE_APPROVAL_RE.fullmatch(approval_ref or "") or not approved_by:
+            raise ValueError("approval_ref must be 'APROVADO HIGH <sha40>' and approved_by must name the approver")
+        if not 1 <= int(max_attempts) <= 10 or not _finite(cooldown_s) or cooldown_s < 0:
+            raise ValueError("max_attempts between 1 and 10 and a non-negative cooldown_s are required")
         with self._mutex, self._tx() as db:
-            row = db.execute("SELECT MAX(peak_delta_mib) AS p FROM gpu_peak WHERE model=? AND digest=? AND num_ctx=? "
-                             "AND workload=? AND verdict='PROVEN'", (model, digest, int(num_ctx), workload)).fetchone()
-        return None if row is None or row["p"] is None else float(row["p"])
+            db.execute("INSERT INTO gpu_probe_approval(key_id,key_json,approval_ref,approved_by,max_attempts,cooldown_s,"
+                       "created_ns) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key_id) DO UPDATE SET approval_ref=excluded.approval_ref,"
+                       "approved_by=excluded.approved_by,max_attempts=excluded.max_attempts,cooldown_s=excluded.cooldown_s,"
+                       "created_ns=excluded.created_ns",
+                       (key.id(), json.dumps(asdict(key), sort_keys=True), approval_ref, approved_by, int(max_attempts),
+                        float(cooldown_s), self._clock()))
+        self._emit([("GPU_PROBE_APPROVED", {"key_id": key.id(), "model": key.model, "num_ctx": key.num_ctx,
+                                            "approval_ref": approval_ref, "max_attempts": int(max_attempts)})])
+
+    def record_peak(self, lease: Lease, record: PeakRecord, *, run_id: str | None = None) -> None:
+        """Keep the record of a peak probe, whatever its verdict. Only the live probe lease of that same key may write
+        it (fencing, GPU-R14); the table refuses UPDATE and DELETE (append-only)."""
+        events: list[tuple[str, dict]] = []
+        with self._mutex, self._tx() as db:
+            now = self._clock()
+            row = self._current(db, lease, now)
+            if row is None or row["probe_key"] != record.key.id():
+                raise PermissionError("record_peak needs the live peak-probe lease of this same key")
+            r = record
+            db.execute("INSERT INTO gpu_peak_record(key_id,key_json,run_id,gpu_uuid,owner,token,profile,verdict,detail,"
+                       "baseline_pre_mib,baseline_post_mib,peak_mib,peak_delta_mib,ceiling_mib,duration_s,samples,max_gap_s,"
+                       "max_step_mib,max_temp_c,load_confirmed,workload_completed,vram_recovered,measured_ns) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (r.key.id(), json.dumps(asdict(r.key), sort_keys=True), run_id, lease.gpu_uuid, lease.owner,
+                        lease.token, self._profile(db).value, r.verdict.value, r.detail, r.baseline_pre_mib,
+                        r.baseline_post_mib, r.peak_mib, r.peak_delta_mib, r.ceiling_mib, r.duration_s, r.samples,
+                        r.max_gap_s, r.max_step_mib, r.max_temp_c, int(r.load_confirmed), int(r.workload_completed),
+                        int(r.vram_recovered), now))
+            events.append(("GPU_PEAK_RECORDED", {"run_id": run_id, "gpu": lease.gpu_uuid, "owner": lease.owner,
+                                                 "token": lease.token, "key_id": r.key.id(), "model": r.key.model,
+                                                 "digest": r.key.digest, "num_ctx": r.key.num_ctx,
+                                                 "verdict": r.verdict.value, "peak_delta_mib": r.peak_delta_mib,
+                                                 "duration_s": r.duration_s, "vram_recovered": r.vram_recovered}))
+        self._emit(events)
+
+    def peak_records(self, key: ProbeKey) -> list[dict]:
+        with self._mutex, self._tx() as db:
+            rows = db.execute("SELECT * FROM gpu_peak_record WHERE key_id=? ORDER BY measured_ns", (key.id(),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def proven_peak(self, key: ProbeKey) -> float | None:
+        """The largest PROVEN peak delta (MiB) for exactly this key, once there are at least ``PROVEN_REPEATS`` PROVEN
+        records younger than ``PEAK_TTL_S``; None otherwise. Not consulted by ``request()`` yet."""
+        with self._mutex, self._tx() as db:
+            since = self._clock() - int(PEAK_TTL_S * NS_PER_S)
+            row = db.execute("SELECT COUNT(*) AS n, MAX(peak_delta_mib) AS p FROM gpu_peak_record WHERE key_id=? "
+                             "AND verdict='PROVEN' AND measured_ns>=?", (key.id(), since)).fetchone()
+        return float(row["p"]) if row["n"] >= PROVEN_REPEATS and row["p"] is not None else None
 
     def clear_hold(self, owner: str, since_ns: int) -> int:
         """The owner's explicit acknowledgement that the VRAM of an ended job is not coming back by itself. It names the
