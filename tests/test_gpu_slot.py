@@ -24,19 +24,6 @@ class WallSource:
         return make_sample(now_ns, self.temp, uuid=FAKE_UUID, used_mib=4000.0)
 
 
-@pytest.fixture
-def arb(tmp_path):
-    src = WallSource()
-    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False, hold_settle_s=0.0), src
-
-
-def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):
-    a, _ = arb
-    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
-        assert slot.still_valid() and a.status()["lease"]["owner"] == "me"
-    assert a.status()["lease"] is None and slot.released.released
-
-
 class StepClock:
     """Arbiter clock that only moves when the test moves it: lease expiry no longer depends on CPU load (#102)."""
 
@@ -45,6 +32,27 @@ class StepClock:
 
     def __call__(self):
         return self.ns
+
+
+@pytest.fixture
+def clock():
+    return StepClock()
+
+
+@pytest.fixture
+def arb(tmp_path, clock):
+    """Arbiter time stands still unless the test moves ``clock``: a starved heartbeat thread cannot expire the lease
+    behind the test's back (#122). Tests about expiry move the clock themselves."""
+    src = WallSource()
+    return GpuArbiter(tmp_path / "g.sqlite", src, lease_s=0.6, monitor_required=False, hold_settle_s=0.0,
+                      clock_ns=clock), src
+
+
+def test_work_runs_inside_the_slot_and_the_lease_is_released(arb):
+    a, _ = arb
+    with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
+        assert slot.still_valid() and a.status()["lease"]["owner"] == "me"
+    assert a.status()["lease"] is None and slot.released.released
 
 
 def _expires(db):
@@ -128,11 +136,12 @@ def test_a_heartbeat_that_cannot_reach_the_arbiter_is_not_silent(arb):
         assert not slot.still_valid()
 
 
-def test_the_renewed_lease_is_the_one_the_work_holds(arb):
+def test_the_renewed_lease_is_the_one_the_work_holds(arb, clock):
     a, _ = arb
     with gpu_slot(a, "me", "llama", 4000.0, peak_proven=True, heartbeat_s=0.1) as slot:
         first = slot.lease.expires_ns
-        assert wait_for(lambda: slot.lease.expires_ns > first)
+        clock.ns += 100_000_000                            # arbiter time moves; the next heartbeat renews from there
+        assert wait_for(lambda: slot.lease.expires_ns > first, seconds=30.0)
 
 
 def test_a_release_that_fails_never_hides_the_error_of_the_work(arb):
