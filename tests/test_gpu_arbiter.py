@@ -16,6 +16,8 @@ from agent_runtime.gpu.policy import REASON_TELEMETRY, REASON_THERMAL
 from agent_runtime.gpu.procs import pid_alive
 from agent_runtime.gpu.telemetry import NS_PER_S, invalid_sample
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 
 class Clock:
     def __init__(self):

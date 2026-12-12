@@ -43,7 +43,7 @@ def _record_lease_span(store: EventStore, trace_id: str, lease: Lease, start: da
 
 
 def run_local_job_gated(arbiter: GpuArbiter, candidate: Candidate, feedback: dict | None, *, owner: str, vram_mib: float,
-                        task_id: str, workload: str = "ollama", peak_proven: bool = False, heartbeat_s: float | None = None, store: EventStore | None = None,
+                        task_id: str, workload: str = "ollama", peak_proven: bool = False, proof=None, heartbeat_s: float | None = None, store: EventStore | None = None,
                         trace_id: str | None = None, session_id: str | None = None, parent_span_id: str | None = None,
                         workflow_id: str | None = None, run_id: str | None = None,
                         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -58,7 +58,7 @@ def run_local_job_gated(arbiter: GpuArbiter, candidate: Candidate, feedback: dic
     lease_outcome = "FAILED"
     writes: list[Callable[[], None]] = []          # span writes wait until the GPU is free
     try:
-        with gpu_slot(arbiter, owner, workload, vram_mib, peak_proven=peak_proven, heartbeat_s=beat) as slot:   # GpuRefused propagates: stay WAITING
+        with gpu_slot(arbiter, owner, workload, vram_mib, peak_proven=peak_proven, proof=proof, heartbeat_s=beat) as slot:   # GpuRefused propagates: stay WAITING
             lease = slot.lease
             start, t0 = clock(), monotonic()
             try:

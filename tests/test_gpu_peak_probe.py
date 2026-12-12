@@ -23,6 +23,8 @@ from agent_runtime.gpu.peak import MAX_PROBE_S, PeakMeter, ProbeKey, Verdict
 from agent_runtime.gpu.policy import REASON_THERMAL
 from agent_runtime.gpu.telemetry import NS_PER_S, invalid_sample
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 APPROVAL = "APROVADO HIGH " + "a" * 40
 
 
@@ -183,7 +185,7 @@ class Calls:
         return True
 
 
-PS_OK = [{"name": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "context_length": 4096, "size_vram": 1}]
+PS_OK = [{"name": "qwen3:14b", "digest": "bdbd181c" + "0" * 56, "context_length": 4096, "size": 2**30, "size_vram": 1}]
 
 
 def meter(src, clock, calls=None, advise=None, **kw):
@@ -642,11 +644,11 @@ def test_an_unsteady_post_baseline_is_invalid(world):                           
     assert rec.verdict is Verdict.INVALID and "post baseline unsteady" in rec.detail
 
 
-def test_a_probe_cannot_also_declare_its_peak_proven(world):                                    # N12
+def test_a_probe_cannot_also_bring_a_proof(world):                                              # N12
     arb, _, _, _ = world
     approve(arb)
     with pytest.raises(ValueError):
-        probe(arb, peak_proven=True)
+        probe(arb, proof=key())
 
 
 def test_an_approval_allows_at_most_ten_attempts(world):                                        # N12

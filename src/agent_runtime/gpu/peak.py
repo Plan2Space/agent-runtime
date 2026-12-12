@@ -32,6 +32,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import re
 import statistics
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -43,6 +44,8 @@ MAX_GAP_S = 2.0                # samples every ~0.5 s; four missed in a row = te
 BASE_SAMPLES = 5
 BASE_SPREAD_MIB = 256.0
 MIN_LOAD_SAMPLES = 10
+MIN_PEAK_OF_LOAD = 0.75          # of the loaded size /api/ps reports; a run on the CPU shows a few MiB
+MIN_ENGINE_PEAK_MIB = 512.0      # SketchUp/V-Ray doing GPU work takes far more than this
 RECOVERY_TOLERANCE_MIB = 512.0  # same tolerance as the arbiter's hold (VRAM_RECOVERY_TOLERANCE_MIB)
 NO_INCREASE_C = 78.0           # GPU-R04: at 78 C no load may grow; a probe only grows, so it stops
 
@@ -86,6 +89,41 @@ class ProbeKey:
 
 
 @dataclass(frozen=True)
+class EngineKey:
+    """A SketchUp build or a V-Ray render: what drives its VRAM. No engine commit and no single fixture, so a merge
+    does not throw the proof away; the commit of a probe goes in its record (``run_id``) as information."""
+
+    kind: str                       # "build" or "render"
+    sketchup_version: str
+    vray_version: str               # "" for a build
+    scene_class: str                # e.g. "single-room": the size of scene the peak was measured with
+    resolution: str                 # "1600x900" for a render, "" for a build
+    gpu_uuid: str
+    driver: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("build", "render"):
+            raise ValueError("kind must be 'build' or 'render'")
+        if not all((self.sketchup_version, self.scene_class, self.gpu_uuid, self.driver)):
+            raise ValueError("sketchup_version, scene_class, gpu_uuid and driver are required")
+        if self.kind == "render" and not (self.vray_version and re.fullmatch(r"[1-9]\d*x[1-9]\d*", self.resolution)):
+            raise ValueError("a render key needs vray_version and a WxH resolution")
+        if self.kind == "build" and (self.vray_version or self.resolution):
+            raise ValueError("a build key has no vray_version or resolution")
+
+    @property
+    def model(self) -> str:         # the name the arbiter's messages and events use for any key
+        return f"engine:{self.kind}"
+
+    @property
+    def num_ctx(self) -> int:
+        return 0
+
+    def id(self) -> str:
+        return hashlib.sha256(json.dumps({"engine": asdict(self)}, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
 class PeakRecord:
     key: ProbeKey
     verdict: Verdict
@@ -103,6 +141,14 @@ class PeakRecord:
     load_confirmed: bool
     workload_completed: bool
     vram_recovered: bool
+    load_mib: float | None = None   # a model's loaded size as /api/ps reports it (not stored: checked before recording)
+
+
+def peak_floor_mib(key, load_mib: float | None) -> float | None:
+    """The smallest VRAM delta a real GPU run of ``key`` can show; None when it cannot be judged (no model size)."""
+    if isinstance(key, EngineKey):
+        return MIN_ENGINE_PEAK_MIB
+    return None if load_mib is None else MIN_PEAK_OF_LOAD * load_mib
 
 
 class PeakMeter:
@@ -128,6 +174,7 @@ class PeakMeter:
         self._temp: float | None = None
         self._n = 0
         self._loaded = self._done = self._stopped = False
+        self._load_mib: float | None = None
         self._verdict: Verdict | None = None
         self._detail: str | None = None
 
@@ -170,11 +217,24 @@ class PeakMeter:
             if (m.get("name") == self._key.model and m.get("digest") == self._key.digest
                     and int(m.get("context_length") or 0) == self._key.num_ctx):
                 self._loaded = True
+                size = m.get("size")
+                self._load_mib = size / 2**20 if isinstance(size, int) and size > 0 else None
                 return True
         if not self.aborted:
             self._abort(Verdict.FAILED, f"/api/ps does not show {self._key.model} with digest {self._key.digest[:12]} "
                                         f"and context {self._key.num_ctx}")
         return False
+
+    def confirm_running(self, running: bool) -> bool:
+        """The load check of an ``EngineKey``: the caller saw its own SketchUp process alive. A model key is confirmed
+        by ``/api/ps`` only (``confirm_loaded``). Not running aborts the probe as FAILED."""
+        if not isinstance(self._key, EngineKey):
+            raise ValueError("a model probe is confirmed by /api/ps (confirm_loaded)")
+        if running:
+            self._loaded = True
+        elif not self.aborted:
+            self._abort(Verdict.FAILED, "the engine process is not running")
+        return self._loaded
 
     def observe(self) -> bool:
         """Take one load sample. True = keep going; False = the probe is stopped (cancelled and unloaded)."""
@@ -283,13 +343,14 @@ class PeakMeter:
                           baseline_post_mib=post, peak_mib=self._peak, peak_delta_mib=delta, ceiling_mib=self._ceiling,
                           duration_s=((self._t_end or self._now()) - start) / NS_PER_S, samples=self._n,
                           max_gap_s=self._max_gap / NS_PER_S, max_step_mib=self._step, max_temp_c=self._temp,
-                          load_confirmed=self._loaded, workload_completed=self._done, vram_recovered=recovered)
+                          load_confirmed=self._loaded, workload_completed=self._done, vram_recovered=recovered,
+                          load_mib=self._load_mib)
 
     def _judge(self, post, recovered, delta) -> tuple[Verdict, str]:
         if self._t0 is None:
             return Verdict.FAILED, "the load never started"
         if not self._loaded:
-            return Verdict.FAILED, "model load not confirmed by /api/ps"
+            return Verdict.FAILED, "load not confirmed (/api/ps for a model, the live process for the engine)"
         if not self._done:
             return Verdict.FAILED, "workload did not complete"
         if self._n < MIN_LOAD_SAMPLES:
@@ -307,8 +368,14 @@ class PeakMeter:
                                      f"(tolerance {RECOVERY_TOLERANCE_MIB:.0f}, GPU-R07)")
         if delta is None or delta <= 0:
             return Verdict.FAILED, f"non-positive delta ({delta}): nothing was loaded"
+        floor = peak_floor_mib(self._key, self._load_mib)
+        if floor is None:
+            return Verdict.INVALID, "/api/ps did not report the model's size: the peak cannot be judged"
+        if delta < floor:
+            return Verdict.INVALID, (f"implausible peak: {delta:.0f} MiB, at least {floor:.0f} expected for what was "
+                                     "loaded (it did not run on the GPU, or the measurement missed it)")
         return Verdict.PROVEN, (f"peak {self._peak:.0f} MiB - lowest baseline = {delta:.0f} MiB over {self._n} samples; "
                                 f"largest step {self._step or 0:.0f} MiB, largest gap {self._max_gap / NS_PER_S:.1f} s")
 
 
-__all__ = ["MAX_PROBE_S", "MIN_LOAD_SAMPLES", "PeakMeter", "PeakRecord", "ProbeKey", "Verdict"]
+__all__ = ["EngineKey", "MAX_PROBE_S", "MIN_LOAD_SAMPLES", "PeakMeter", "PeakRecord", "ProbeKey", "Verdict"]

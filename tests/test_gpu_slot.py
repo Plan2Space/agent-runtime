@@ -12,6 +12,8 @@ from agent_runtime.gpu.fake import FAKE_UUID, make_sample
 from agent_runtime.gpu.slot import GpuRefused, gpu_slot
 from agent_runtime.gpu.telemetry import invalid_sample
 
+pytestmark = pytest.mark.usefixtures("declared_peaks_count")   # peak_proven=True stands in for a recorded proof
+
 
 class WallSource:
     def __init__(self, temp=55.0):
