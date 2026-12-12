@@ -112,6 +112,23 @@ def test_agent_bar_next_runs_the_bridge_before_the_node_tests(tmp_path):
     assert Path(steps["node --test"].env["P2S_ABN_PYTHON"]).parts[-3] == "venv-bridge"
 
 
+def test_agent_bar_next_lints_python_outside_the_bridge(tmp_path):
+    steps = next_steps(tmp_path, "bridge/pyproject.toml", "bridge/a.py", "scripts/performance/measure.py", "tools/x.py")
+    step = steps["ruff (outside bridge)"]
+    # the bridge's locked ruff and rules, on exactly the files its own "ruff (bridge)" step does not see
+    assert step.cmd[:4] == ["uv", "run", "--directory", "bridge"] and step.cmd[-4:] == [
+        "--config", "pyproject.toml", "../scripts/performance/measure.py", "../tools/x.py"]
+    assert step.env == steps["ruff (bridge)"].env
+
+
+def test_agent_bar_next_python_outside_a_missing_bridge_is_not_silently_skipped(tmp_path):
+    assert "ruff (outside bridge)" in next_steps(tmp_path, "scripts/x.py")
+
+
+def test_agent_bar_next_without_python_outside_the_bridge_has_no_extra_ruff(tmp_path):
+    assert "ruff (outside bridge)" not in next_steps(tmp_path, "bridge/pyproject.toml", "bridge/a.py")
+
+
 def test_agent_bar_next_without_code_only_scans_secrets(tmp_path):
     assert list(next_steps(tmp_path, "README.md", "CLAUDE.md", "docs/adr/0001.md")) == ["gitleaks"]
 
