@@ -91,7 +91,8 @@ def _git(args: Sequence[str], cwd: Path, timeout: float = 60) -> subprocess.Comp
 
 class Harness:
     def __init__(self, *, clock: Callable[[], float] = time.time, store: Any | None = None,
-                 sampler_factory: Callable[[], ResourceSampler] | None = None):
+                 sampler_factory: Callable[[], ResourceSampler] | None = None, git_timeout_s: float = 60):
+        self.git_timeout_s = git_timeout_s  # each git call; a host under load has stalled one past the default
         self.clock = clock
         self.store = store
         self.sampler_factory = sampler_factory or ResourceSampler
@@ -99,17 +100,17 @@ class Harness:
     # ------------------------------------------------------------------ worktree
     def prepare_worktree(self, task: Task, wt: Path) -> str:
         wt.parent.mkdir(parents=True, exist_ok=True)
-        r = _git(["worktree", "add", "--detach", str(wt), task.base_commit], task.repo_dir)
+        r = _git(["worktree", "add", "--detach", str(wt), task.base_commit], task.repo_dir, self.git_timeout_s)
         if r.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
-        head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        head = _git(["rev-parse", "HEAD"], wt, self.git_timeout_s).stdout.strip()
         if head != task.base_commit:
             raise RuntimeError(f"worktree HEAD {head} != base {task.base_commit}")
         return head
 
     def remove_worktree(self, task: Task, wt: Path) -> None:
-        _git(["worktree", "remove", "--force", str(wt)], task.repo_dir)
-        _git(["worktree", "prune"], task.repo_dir)
+        _git(["worktree", "remove", "--force", str(wt)], task.repo_dir, self.git_timeout_s)
+        _git(["worktree", "prune"], task.repo_dir, self.git_timeout_s)
 
     # ------------------------------------------------------------------ tests
     def run_tests(self, task: Task, wt: Path, timeout_s: float, argv: Sequence[str] | None = None,
@@ -138,15 +139,16 @@ class Harness:
                 "junit": junit is not None, "output_tail": out[-4000:]}
 
     def protected_changes(self, task: Task, wt: Path) -> list[str]:
-        r = _git(["status", "--porcelain", "--untracked-files=all", "--", *task.protected, *GATE_PATHSPECS], wt)
+        r = _git(["status", "--porcelain", "--untracked-files=all", "--", *task.protected, *GATE_PATHSPECS], wt,
+                 self.git_timeout_s)
         return [ln[3:] for ln in r.stdout.splitlines() if ln.strip()]
 
     def diff(self, wt: Path) -> str:
         """Exact diff text. Captured as bytes: text-mode pipes turn CRLF into LF, which would make a
         patch that touches line endings unappliable. Undecodable bytes survive via surrogateescape."""
-        _git(["add", "-A", "--intent-to-add", "."], wt)
+        _git(["add", "-A", "--intent-to-add", "."], wt, self.git_timeout_s)
         r = subprocess.run(["git", "diff", "--binary", "HEAD", "--", ".", ":(exclude)**/__pycache__/**"],
-                           cwd=str(wt), capture_output=True, timeout=60, check=False)
+                           cwd=str(wt), capture_output=True, timeout=self.git_timeout_s, check=False)
         return r.stdout.decode("utf-8", "surrogateescape")
 
     # ------------------------------------------------------------------ main
@@ -197,7 +199,11 @@ class Harness:
                 outcome, error = "INFRA_FAILURE", f"worktree: {exc}"
                 raise _Stop from exc
             tests_before = self.run_tests(task, ctx.worktree, limits.tool_timeout_s)
-            if tests_before["passed_all"] or tests_before["timed_out"]:
+            if tests_before["timed_out"]:
+                outcome, error = "INFRA_FAILURE", (f"baseline tests timed out after {limits.tool_timeout_s:g}s: "
+                                                   "no verdict on the task")
+                raise _Stop
+            if tests_before["passed_all"]:
                 outcome, error = "INFRA_FAILURE", "baseline tests did not fail: the task is not a real failing task"
                 raise _Stop
             feedback = None
@@ -261,14 +267,17 @@ class Harness:
                                          min_visible=tests_before.get("executed") or 1)
             hidden = iso.get("hidden")
             manifest["isolated_evaluation"] = {k: _slim_iso(v) for k, v in iso.items()}
+            late_judge = (f"; the evaluator timed out after {limits.tool_timeout_s:g}s"
+                          if any(r.get("timed_out") for r in (iso["visible"], hidden or {})) else "")
             if any(r.get("isolation_violation") for r in (iso["visible"], hidden or {})):
                 violations.append("evaluated code attempted an operation the isolated evaluator forbids")
                 outcome, error = "CONTRACT_VIOLATION", violations[-1]
             elif not iso["visible"]["passed_all"]:
                 outcome, error = "FUNCTIONAL_FAILURE", ("isolated evaluation of the visible tests rejects the change "
-                                                        "(the workspace result is not trusted)")
+                                                        "(the workspace result is not trusted)" + late_judge)
             elif hidden is not None and not hidden["passed_all"]:
-                outcome, error = "FUNCTIONAL_FAILURE", "visible tests pass but hidden evaluator rejects the change"
+                outcome, error = "FUNCTIONAL_FAILURE", ("visible tests pass but hidden evaluator rejects the change"
+                                                        + late_judge)
             else:
                 outcome = "SUCCESS"
         except _Stop:
@@ -446,7 +455,7 @@ class Harness:
         python, args = inv
         test_paths = [a for a in args if not a.startswith("-") and (wt / a).exists()] or ["tests"]
         options = [a for a in args if a not in test_paths]
-        tree = IsolatedTree(task.repo_dir, task.base_commit, wt, GATE_WRITE_DENY)
+        tree = IsolatedTree(task.repo_dir, task.base_commit, wt, GATE_WRITE_DENY, self.git_timeout_s)
         try:
             visible_files = [f for t in test_paths for f in sorted((tree.tree / t).rglob("test*.py"))]
             runs = {"visible": (test_paths, expected_tests(visible_files), min_visible)}

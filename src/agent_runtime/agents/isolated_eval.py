@@ -253,16 +253,16 @@ def expected_tests(files: Sequence[Path]) -> set[str]:
     return names
 
 
-def _git(args: Sequence[str], cwd: Path) -> None:
-    r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=120, check=False)
+def _git(args: Sequence[str], cwd: Path, timeout_s: float) -> None:
+    r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout_s, check=False)
     if r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {r.stderr.strip()[:300]}")
 
 
-def _changed_src(wt: Path) -> list[tuple[str, bool]]:
+def _changed_src(wt: Path, timeout_s: float) -> list[tuple[str, bool]]:
     """(path, deleted) for every path under src/ that differs from the base commit, untracked files included."""
     r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--no-renames", "--", "src"],
-                       cwd=str(wt), capture_output=True, text=True, timeout=60, check=False)
+                       cwd=str(wt), capture_output=True, text=True, timeout=timeout_s, check=False)
     out = []
     for line in r.stdout.splitlines():
         if len(line) > 3:
@@ -274,17 +274,19 @@ def _changed_src(wt: Path) -> list[tuple[str, bool]]:
 class IsolatedTree:
     """Clean evaluation tree for one task; remove() always (it holds a git worktree)."""
 
-    def __init__(self, repo: Path, base_commit: str, wt: Path, gate_deny: Sequence[str]):
+    def __init__(self, repo: Path, base_commit: str, wt: Path, gate_deny: Sequence[str], git_timeout_s: float = 60):
         self.root = Path(tempfile.mkdtemp(prefix="p2s-eval-"))
         self.repo = repo
         self.tree = self.root / "tree"
-        _git(["worktree", "add", "-q", "--detach", str(self.tree), base_commit], repo)
+        self.git_timeout_s = git_timeout_s
+        # checking out a tree has always had twice the time of the other git calls
+        _git(["worktree", "add", "-q", "--detach", str(self.tree), base_commit], repo, max(120, git_timeout_s))
         src = self.tree / "src"
         self.top = sorted(p.stem if p.is_file() else p.name for p in src.iterdir()
                           if (p.is_dir() and (p / "__init__.py").is_file()) or (p.is_file() and p.suffix == ".py")) \
             if src.is_dir() else []
         self.copied: list[str] = []
-        for rel, deleted in _changed_src(wt):
+        for rel, deleted in _changed_src(wt, git_timeout_s):
             low = rel.lower()
             if any(fnmatch.fnmatchcase(low, g.lower()) for g in gate_deny):
                 continue
@@ -309,6 +311,7 @@ class IsolatedTree:
 
     def remove(self) -> None:
         subprocess.run(["git", "worktree", "remove", "--force", str(self.tree)], cwd=str(self.repo),
-                       capture_output=True, timeout=60, check=False)
-        subprocess.run(["git", "worktree", "prune"], cwd=str(self.repo), capture_output=True, timeout=60, check=False)
+                       capture_output=True, timeout=self.git_timeout_s, check=False)
+        subprocess.run(["git", "worktree", "prune"], cwd=str(self.repo), capture_output=True,
+                       timeout=self.git_timeout_s, check=False)
         shutil.rmtree(self.root, ignore_errors=True)
