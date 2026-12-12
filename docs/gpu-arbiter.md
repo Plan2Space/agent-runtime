@@ -89,6 +89,7 @@ Verificação por mutação (`E:\Claude\data\runs\p2s-gpu-safety\mutate.py`, tel
 
 - Sem consumidor: o executor local e a fila do agent-bar precisam usar `gpu_slot` (M3). Sem isso, nada é protegido.
 - O monitor precisa ser iniciado por quem sobe o executor (thread ou processo). Sem ele o árbitro recusa tudo, de propósito.
+- Um `hold` sem monitor vivo é medido por quem usa `gpu_slot` (`sample_while_held`, ao liberar e ao ser recusado): assenta pela mesma regra de VRAM estável, sem `clear_hold` (#126). Quem chama `request`/`release` direto não ganha isso. A admissão continua exigindo o monitor batendo.
 - O `hold` por VRAM não devolvida pode prender a GPU se outro programa (um jogo) passar a usar a VRAM depois do fim do trabalho: a saída é `clear_hold()`, pedida pelo dono, e o painel mostra o hold.
 - O pid reutilizado por outro programa mantém o lease vivo; a hora de criação do processo não é guardada ainda.
 - Dois arquivos de árbitro para a mesma GPU desfazem o "um só": o caminho precisa ser fixo (M3).

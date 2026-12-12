@@ -13,11 +13,42 @@ from __future__ import annotations
 
 import argparse
 import threading
+import time
+import weakref
 from collections.abc import Callable
 
 from .arbiter import GpuArbiter
 
 DEFAULT_INTERVAL_S = 2.0
+HOLD_SAMPLER_MAX_ERRORS = 30      # consecutive: a broken driver or database ends the sampler, the next asker starts one
+
+_samplers: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_samplers_lock = threading.Lock()
+
+
+def sample_while_held(arbiter: GpuArbiter) -> None:
+    """Keep a hold sampled from this process until it settles, so it does not depend on whoever held the lease keeping
+    a monitor alive (#126). At most one daemon thread per arbiter; it ends when there is no hold, or with the process."""
+    with _samplers_lock:
+        running = _samplers.get(arbiter)
+        if running is not None and running.is_alive():
+            return
+        thread = threading.Thread(target=_sample_hold, args=(arbiter,), name="gpu-hold-sampler", daemon=True)
+        _samplers[arbiter] = thread
+        thread.start()
+
+
+def _sample_hold(arbiter: GpuArbiter) -> None:
+    errors = 0
+    interval = min(DEFAULT_INTERVAL_S, arbiter.thermal_stale_after_s / 2)
+    while errors < HOLD_SAMPLER_MAX_ERRORS:
+        try:
+            if not arbiter.sample_if_held(unless_beaten_within_s=interval * 0.75):
+                return
+            errors = 0
+        except Exception:
+            errors += 1
+        time.sleep(interval)
 
 
 class GpuMonitor:
