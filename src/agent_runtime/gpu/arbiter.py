@@ -51,6 +51,9 @@ VRAM_RECOVERY_TOLERANCE_MIB = 512.0
 HOLD_SETTLE_S = 20.0         # the VRAM must stay back for this long, on samples taken after the hold began
 MONITOR_STALE_S = 10.0       # the monitor beats every 2 s; silent for 10 s, nothing new is admitted
 ISOLATED_CAP_MIB = 4096.0    # an unproven job may only run as a small, isolated benchmark
+# a peak probe (FA-08) measures an unproven peak above the cap, but only on an idle GPU: nothing in VRAM beyond the
+# desktop, i.e. at most the reserve plus this slack. Every other admission rule still applies.
+PROBE_IDLE_SLACK_MIB = 1024.0
 BOOT_TOLERANCE_S = 30.0      # the boot time is derived from the wall clock, which jitters
 MAX_PID = 2**32 - 1
 WAITER_TTL_S = 3600.0
@@ -85,6 +88,10 @@ CREATE TABLE IF NOT EXISTS gpu_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS gpu_oom (workload TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gpu_waiters (owner TEXT NOT NULL, workload TEXT NOT NULL, since_ns INTEGER NOT NULL,
   reason TEXT NOT NULL, PRIMARY KEY (owner, workload));
+CREATE TABLE IF NOT EXISTS gpu_peak (
+  model TEXT NOT NULL, digest TEXT NOT NULL, num_ctx INTEGER NOT NULL, workload TEXT NOT NULL, verdict TEXT NOT NULL,
+  baseline_mib REAL NOT NULL, peak_mib REAL, peak_delta_mib REAL, ceiling_mib REAL NOT NULL, duration_s REAL NOT NULL,
+  samples INTEGER NOT NULL, max_temp_c REAL, measured_ns INTEGER NOT NULL);
 """
 _ADDED_COLUMNS = (("gpu_lease", "pid_start", "INTEGER"), ("gpu_hold", "recovered_since_ns", "INTEGER"),
                   ("gpu_hold", "last_ok_ns", "INTEGER"))
@@ -410,7 +417,7 @@ class GpuArbiter:
     # ---- admission ------------------------------------------------------------------------------------
 
     def request(self, owner: str, workload: str, vram_mib: float, pid: int, *, peak_proven: bool = False,
-                isolated_benchmark: bool = False) -> Admission:
+                isolated_benchmark: bool = False, peak_probe: bool = False) -> Admission:
         if not owner or not workload or not isinstance(pid, int) or not (0 < pid <= MAX_PID):
             raise ValueError("owner, workload and a pid between 1 and 2**32-1 are required")
         if not _finite(vram_mib) or vram_mib <= 0:
@@ -421,7 +428,8 @@ class GpuArbiter:
         with self._mutex, self._tx() as db:
             now = self._clock()
             self._enter(db, now, events)
-            result = self._decide(db, owner, workload, float(vram_mib), pid, started, peak_proven, isolated_benchmark, sample, now, events)
+            result = self._decide(db, owner, workload, float(vram_mib), pid, started, peak_proven, isolated_benchmark, sample, now,
+                                  events, peak_probe)
         self._emit(events)
         return result
 
@@ -431,7 +439,8 @@ class GpuArbiter:
         events.append(("GPU_ADMISSION_REFUSED", {"owner": owner, "workload": workload, "reasons": list(reasons), "detail": detail}))
         return Admission(False, None, tuple(reasons), detail, retry_after_s)
 
-    def _decide(self, db, owner, workload, vram_mib, pid, started, peak_proven, isolated, sample, now, events) -> Admission:
+    def _decide(self, db, owner, workload, vram_mib, pid, started, peak_proven, isolated, sample, now, events,
+                probe=False) -> Admission:
         profile = self._profile(db)
         margin, busy_above = _RULES[profile]
         if profile is Profile.GAMING:
@@ -477,7 +486,14 @@ class GpuArbiter:
         if sample.util_gpu_pct > busy_above:
             return self._refuse(db, owner, workload, now, (REASON_EXTERNAL,),
                                 f"GPU at {sample.util_gpu_pct:.0f} % with no lease of ours (limit {busy_above:.0f} % in {profile.value})", events)
-        if not peak_proven:
+        probe = bool(probe and not peak_proven)
+        if probe:
+            idle_max = self._reserve + PROBE_IDLE_SLACK_MIB
+            if sample.vram_used_mib > idle_max:
+                return self._refuse(db, owner, workload, now, (REASON_MEMORY,),
+                                    f"a peak probe needs an idle GPU: {sample.vram_used_mib:.0f} MiB in use, idle is at most "
+                                    f"{idle_max:.0f} MiB (reserve + {PROBE_IDLE_SLACK_MIB:.0f})", events)
+        elif not peak_proven:
             if not isolated:
                 return self._refuse(db, owner, workload, now, (REASON_MEMORY,), "VRAM peak not proven: admit only as an isolated benchmark", events)
             if vram_mib > self._isolated_cap:
@@ -501,7 +517,8 @@ class GpuArbiter:
                                                     "token": token, "waited_s": (now - waiter["since_ns"]) / NS_PER_S}))
         events.append(("GPU_LEASE_GRANTED", {"gpu": gpu, "owner": owner, "workload": workload, "token": token, "vram_mib": vram_mib,
                                              "profile": profile.value, "temp_c": sample.temp_c,
-                                             "isolated_benchmark": bool(isolated and not peak_proven)}))
+                                             "isolated_benchmark": bool(isolated and not peak_proven and not probe),
+                                             "peak_probe": probe}))
         return Admission(True, lease, (), f"granted token {token}")
 
     # ---- lease life -----------------------------------------------------------------------------------
@@ -562,6 +579,28 @@ class GpuArbiter:
                                                   "vram_recovered": recovered}))
         self._emit(events)
         return Released(True, recovered, detail + f"; the GPU stays on hold for {self._settle_ns / NS_PER_S:.0f} s of steady VRAM")
+
+    # ---- measured peaks (FA-08) -----------------------------------------------------------------------
+
+    def record_peak(self, record) -> None:
+        """Keep the record of a peak probe (``peak.PeakRecord``), PROVEN or aborted. Append-only."""
+        with self._mutex, self._tx() as db:
+            db.execute("INSERT INTO gpu_peak(model,digest,num_ctx,workload,verdict,baseline_mib,peak_mib,peak_delta_mib,"
+                       "ceiling_mib,duration_s,samples,max_temp_c,measured_ns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (record.model, record.digest, record.num_ctx, record.workload, record.verdict.value,
+                        record.baseline_mib, record.peak_mib, record.peak_delta_mib, record.ceiling_mib, record.duration_s,
+                        record.samples, record.max_temp_c, self._clock()))
+        self._emit([("GPU_PEAK_RECORDED", {"model": record.model, "digest": record.digest, "num_ctx": record.num_ctx,
+                                            "workload": record.workload, "verdict": record.verdict.value,
+                                            "peak_delta_mib": record.peak_delta_mib, "duration_s": record.duration_s})])
+
+    def proven_peak(self, model: str, digest: str, num_ctx: int, workload: str) -> float | None:
+        """Largest PROVEN peak delta (MiB) for exactly this model, digest, context and workload; None if never proven.
+        An aborted probe is never a proven peak."""
+        with self._mutex, self._tx() as db:
+            row = db.execute("SELECT MAX(peak_delta_mib) AS p FROM gpu_peak WHERE model=? AND digest=? AND num_ctx=? "
+                             "AND workload=? AND verdict='PROVEN'", (model, digest, int(num_ctx), workload)).fetchone()
+        return None if row is None or row["p"] is None else float(row["p"])
 
     def clear_hold(self, owner: str, since_ns: int) -> int:
         """The owner's explicit acknowledgement that the VRAM of an ended job is not coming back by itself. It names the

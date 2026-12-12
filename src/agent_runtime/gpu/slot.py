@@ -83,11 +83,12 @@ class SlotHandle:
 
 @contextmanager
 def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *, pid: int | None = None,
-             peak_proven: bool = False, isolated_benchmark: bool = False, heartbeat_s: float = 10.0) -> Iterator[SlotHandle]:
+             peak_proven: bool = False, isolated_benchmark: bool = False, peak_probe: bool = False,
+             heartbeat_s: float = 10.0) -> Iterator[SlotHandle]:
     if heartbeat_s <= 0 or heartbeat_s * 3 > arbiter.lease_seconds * (1 + 1e-9):
         raise ValueError("heartbeat_s must be positive and at most a third of the lease")
     admission = arbiter.request(owner, workload, vram_mib, pid or os.getpid(), peak_proven=peak_proven,
-                                isolated_benchmark=isolated_benchmark)
+                                isolated_benchmark=isolated_benchmark, peak_probe=peak_probe)
     if not admission.granted:
         raise GpuRefused(admission)
     handle = SlotHandle(arbiter, admission.lease)

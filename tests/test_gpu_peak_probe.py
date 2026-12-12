@@ -51,7 +51,7 @@ def world(tmp_path):
     return arb, src, clock, events
 
 
-def probe(arb, vram=11000.0, **kw):
+def probe(arb, vram=10000.0, **kw):                                         # <= 14003 free - 2048 - 1024 (ECO)
     return arb.request("f1a-peak", "ollama+sketchup", vram, 111, peak_probe=True, **kw)
 
 
