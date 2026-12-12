@@ -304,7 +304,7 @@ def test_the_process_table_is_read_once_and_by_exact_image_name(monkeypatch):
 
 # ------------------------------------------------------------------------------------- the GPU work must be vray's own
 def test_another_process_keeping_the_gpu_busy_does_not_prove_a_cpu_render(tmp_path):
-    m = Machine(tmp_path, util=3.0, other=95.0)
+    m = Machine(tmp_path, util=3.0, other=100.0)          # averaged with vray's 3 % it would pass the 50 % threshold
     out = m.run()
     assert out["verdict"] == "INVALID" and "vray.exe was busy on the GPU for 0 s" in out["detail"], out
 
@@ -351,3 +351,31 @@ def test_a_key_for_another_device_or_preset_is_refused(tmp_path, change):
     m = Machine(tmp_path)
     out = m.run(key(**change))
     assert out["status"] == "REFUSED" and "preset" in out["detail"] and m.commands == [], out
+
+
+@pytest.mark.parametrize("every, verdict", [(3, "PROVEN"), (12, "INVALID")])      # a sample each 1.5 s or each 6 s
+def test_a_per_process_sample_speaks_for_two_seconds_only(tmp_path, every, verdict):
+    m = Machine(tmp_path, ticks=240)
+    real, calls = m.src.process_utilization, []
+
+    def sparse(since_us):
+        calls.append(since_us)
+        return real(since_us) if len(calls) % every == 1 else []
+    m.src.process_utilization = sparse
+    out = m.run()
+    assert out["verdict"] == verdict, out
+
+
+def test_an_old_sample_returned_again_does_not_keep_the_process_busy(tmp_path):
+    m = Machine(tmp_path)
+    m.src.process_utilization = lambda since_us: [(VRAY_PID, 95, 7)]
+    out = m.run()
+    assert out["verdict"] == "INVALID" and "busy" in out["detail"], out
+
+
+def test_a_proven_render_records_how_long_the_process_was_busy(tmp_path):
+    m = Machine(tmp_path)
+    out = m.run()
+    assert out["verdict"] == "PROVEN", out
+    stored = m.arb.peak_records(key())[0]["detail"]
+    assert stored == out["detail"] and "busy_s=" in stored and "vray_s=" in stored and "frame_s=10" in stored, stored

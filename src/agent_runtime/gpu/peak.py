@@ -91,7 +91,8 @@ class ProbeKey:
 @dataclass(frozen=True)
 class EngineKey:
     """A SketchUp build or a V-Ray render: what drives its VRAM. No engine commit and no single fixture, so a merge
-    does not throw the proof away; the commit of a probe goes in its record (``run_id``) as information."""
+    does not throw the proof away. Nothing records the commit either: neither the approval nor the peak record binds the
+    engine's commit or the job file."""
 
     kind: str                       # "build" or "render"
     sketchup_version: str

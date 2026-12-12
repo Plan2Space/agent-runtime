@@ -92,7 +92,7 @@ class _Tap:
         if self.pids and self._last is not None:
             dt = min((now_ns - self._last) / NS_PER_S, 2.0)
             self.vray_s += dt
-            samples = self.source.process_utilization(self._since_us)
+            samples = [x for x in self.source.process_utilization(self._since_us) if x[2] > self._since_us]
             self._since_us = max([self._since_us, *(ts for _, _, ts in samples)])
             mine = [sm for pid, sm, _ in samples if pid in self.pids]
             if mine:
@@ -258,6 +258,10 @@ def _measure(slot, tap, key, job, cmd, repo, run_dir, log, ceiling_mib, max_s, p
             wrong = (Verdict.FAILED, f"the run's manifest could not be read: {type(exc).__name__}: {exc}")
         if wrong:
             record = dataclasses.replace(record, verdict=wrong[0], detail=f"{wrong[1]}; {record.detail}")
+        elif key.kind == "render":              # what the 50 % threshold was judged on, for its calibration
+            frame_s = sum(o["render"]["frame_s"] for o in _manifest(key, run_dir)["outputs"])
+            record = dataclasses.replace(record, detail=f"vray.exe busy_s={tap.busy_s:.1f} vray_s={tap.vray_s:.1f} "
+                                                        f"frame_s={frame_s:.0f}; {record.detail}")
     return record
 
 
@@ -265,10 +269,14 @@ def _text(*paths: Path) -> str:
     return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in paths if p.is_file())
 
 
+def _manifest(key: EngineKey, run_dir: Path) -> dict:
+    name = "run_manifest.json" if key.kind == "build" else "render_manifest.json"
+    return json.loads((run_dir / name).read_text(encoding="utf-8"))
+
+
 def _judge_run(key: EngineKey, job: dict, run_dir: Path, tap: _Tap) -> tuple[Verdict, str] | None:
     """None when the run is what the key describes and really used the GPU."""
-    name = "run_manifest.json" if key.kind == "build" else "render_manifest.json"
-    m = json.loads((run_dir / name).read_text(encoding="utf-8"))
+    m = _manifest(key, run_dir)
     if m.get("status") != "OK" or m.get("verdict") != "PASS":
         return Verdict.FAILED, f"the engine run ended {m.get('status')} / {m.get('verdict')}"
     info = m["sketchup"] if key.kind == "build" else m["export"]
