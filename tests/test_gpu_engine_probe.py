@@ -379,3 +379,9 @@ def test_a_proven_render_records_how_long_the_process_was_busy(tmp_path):
     assert out["verdict"] == "PROVEN", out
     stored = m.arb.peak_records(key())[0]["detail"]
     assert stored == out["detail"] and "busy_s=" in stored and "vray_s=" in stored and "frame_s=10" in stored, stored
+
+
+def test_a_version_the_engine_writes_as_a_number_equals_the_keys_text(tmp_path):
+    m = Machine(tmp_path, vray=72001)                                      # render_export.rb writes VRay::VERSION
+    out = m.run(key(vray_version="72001"))
+    assert out["verdict"] == "PROVEN", out

@@ -281,11 +281,11 @@ def _judge_run(key: EngineKey, job: dict, run_dir: Path, tap: _Tap) -> tuple[Ver
         return Verdict.FAILED, f"the engine run ended {m.get('status')} / {m.get('verdict')}"
     info = m["sketchup"] if key.kind == "build" else m["export"]
     sketchup = info["version" if key.kind == "build" else "sketchup_version"]
-    if sketchup != key.sketchup_version:
+    if str(sketchup) != str(key.sketchup_version):
         return Verdict.INVALID, f"SketchUp is {sketchup}, the key says {key.sketchup_version}"
     if key.kind == "build":
         return None
-    if info["vray_version"] != key.vray_version:
+    if str(info["vray_version"]) != str(key.vray_version):   # the engine writes a number (72001)
         return Verdict.INVALID, f"V-Ray is {info['vray_version']}, the key says {key.vray_version}"
     outputs = m["outputs"]
     if sorted(o["key"] for o in outputs) != sorted(job["only"]):
