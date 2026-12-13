@@ -77,6 +77,9 @@ class Ollama:
     def tags(self) -> list[dict]:
         return self._call("GET", "/api/tags")["models"]
 
+    def show(self, model: str) -> dict:
+        return self._call("POST", "/api/show", {"model": model})
+
     def ps(self) -> list[dict]:
         return self._call("GET", "/api/ps")["models"]
 
