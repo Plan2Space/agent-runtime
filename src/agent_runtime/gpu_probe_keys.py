@@ -3,8 +3,11 @@
 It records no approval, never opens the arbiter and loads no model: it asks Ollama (loopback) for its version, tags and
 show, and nvidia-smi for the GPU and driver. Each key still needs its own named approval before a probe.
 
+Existing files with other content are never overwritten: one directory holds one key.
+
 Where the four server settings of the key come from (no API reports them), in ``server_source``:
-- ``server.log``: the last load of THIS model (same weights file) at THIS num_ctx with every layer on the GPU;
+- ``server.log``: the last load of THIS model (same weights file, no other installed tag using it) at THIS num_ctx, one
+  parallel sequence, with every layer on the GPU;
 - ``declared``: with no such load, all four given on the command line. ``gpu_probe`` checks them against the real load
   and records INVALID on a difference, so a wrong declaration costs an approved attempt, never a false proof.
 A declaration that the log contradicts is refused.
@@ -29,6 +32,7 @@ from .gpu_probe import WORKLOAD_NAME, Ollama, Refused, loaded_config
 LOAD_MARK = 'msg="starting llama-server"'
 BLOB = re.compile(r"sha256-([0-9a-f]{64})")
 FIELDS = ("flash_attn", "kv_cache_type", "num_parallel", "num_batch")
+KV_TYPES = ("f16", "q8_0", "q4_0")
 WORKLOAD_FILE = "workload-conversa.json"
 
 WORKLOAD = {   # what the app asks in a plain message: the model alone, no tools, no SketchUp or V-Ray
@@ -61,12 +65,18 @@ def from_log(text: str, blob: str, num_ctx: int) -> dict:
         command = piece.split("\n", 1)[0]
         _, seen = loaded_config(LOAD_MARK + piece)
         done, total = seen.get("layers", (0, 0))
-        if blob in BLOB.findall(command) and seen.get("num_ctx") == num_ctx and total and done == total:
+        if (blob in BLOB.findall(command) and seen.get("num_ctx") == num_ctx and seen.get("num_parallel") == 1
+                and total and done == total):
             return {f: seen[f] for f in FIELDS if f in seen}
     return {}
 
 
-def server_settings(seen: dict, declared: dict) -> tuple[dict, str]:
+def weights_of(ollama, model: str) -> str | None:
+    found = re.search(r"^FROM .*?sha256-([0-9a-f]{64})", ollama.show(model).get("modelfile", ""), re.MULTILINE)
+    return found.group(1) if found else None
+
+
+def server_settings(seen: dict, declared: dict, shared: list[str]) -> tuple[dict, str]:
     given = {f: v for f, v in declared.items() if v is not None}
     if wrong := [f"{f}: declared {v}, server.log {seen[f]}" for f, v in given.items() if f in seen and seen[f] != v]:
         raise Refused("declared values differ from the load in server.log: " + "; ".join(wrong))
@@ -74,22 +84,31 @@ def server_settings(seen: dict, declared: dict) -> tuple[dict, str]:
         return seen, "server.log"
     if len(given) == len(FIELDS):
         return given, "declared"
+    if shared:
+        raise Refused(f"the weights are also used by {', '.join(shared)}: server.log cannot tell their loads apart, "
+                      "declare all of --flash-attn, --kv-cache-type, --num-parallel and --num-batch")
     raise Refused("server.log has no complete load of this model at this num_ctx with every layer on the GPU: load it "
                   "once under the arbiter, or declare all of --flash-attn, --kv-cache-type, --num-parallel and "
                   "--num-batch")
 
 
 def build(ollama, a) -> tuple[dict, bytes]:
-    tag = next((m for m in ollama.tags() if m.get("name") == a.model), None)
+    tags = ollama.tags()
+    tag = next((m for m in tags if m.get("name") == a.model), None)
     if tag is None:
         raise Refused(f"{a.model} is not installed")
-    found = re.search(r"^FROM .*?sha256-([0-9a-f]{64})", ollama.show(a.model).get("modelfile", ""), re.MULTILINE)
-    if not found:
+    blob = weights_of(ollama, a.model)
+    if not blob:
         raise Refused(f"/api/show does not name the weights file of {a.model}")
-    log = a.server_log.read_text(encoding="utf-8", errors="replace") if a.server_log.is_file() else ""
+    if not a.server_log.is_file():
+        raise Refused(f"server.log not found at {a.server_log}: the probe needs it to check the load")
+    if a.num_parallel not in (None, 1):
+        raise Refused("only one parallel sequence: the probe compares the n_ctx of the load, which is then the total")
+    shared = sorted(m["name"] for m in tags if m["name"] != a.model and weights_of(ollama, m["name"]) == blob)
+    log = "" if shared else a.server_log.read_text(encoding="utf-8", errors="replace")
     declared = {"flash_attn": None if a.flash_attn is None else a.flash_attn == "on",
                 "kv_cache_type": a.kv_cache_type, "num_parallel": a.num_parallel, "num_batch": a.num_batch}
-    settings, source = server_settings(from_log(log, found.group(1), a.num_ctx), declared)
+    settings, source = server_settings(from_log(log, blob, a.num_ctx), declared, shared)
     raw = json.dumps(WORKLOAD, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     gpu, driver = gpu_and_driver()
     version = ollama.version()
@@ -102,6 +121,15 @@ def build(ollama, a) -> tuple[dict, bytes]:
     return doc, raw
 
 
+def write_new(out: Path, files: dict[str, bytes]) -> None:
+    """All or nothing: a file already there with other content (another model's key, an approved set) is kept."""
+    if other := [n for n, data in files.items() if (out / n).exists() and (out / n).read_bytes() != data]:
+        raise Refused(f"{', '.join(other)} already exists in {out} with other content: use an empty directory")
+    out.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        (out / name).write_bytes(data)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Write the GPU-R17 probe key of the 'conversa' workload. Records nothing.")
     ap.add_argument("--out", required=True, type=Path, help="directory for keys.json and the workload file")
@@ -111,15 +139,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-log", type=Path,
                     default=Path(os.environ.get("LOCALAPPDATA", ".")) / "Ollama" / "server.log")
     ap.add_argument("--flash-attn", choices=("on", "off"))
-    ap.add_argument("--kv-cache-type")
+    ap.add_argument("--kv-cache-type", choices=KV_TYPES)
     ap.add_argument("--num-parallel", type=int)
     ap.add_argument("--num-batch", type=int)
     a = ap.parse_args(argv)
     try:
         doc, raw = build(Ollama(a.ollama), a)
-        a.out.mkdir(parents=True, exist_ok=True)
-        (a.out / WORKLOAD_FILE).write_bytes(raw)
-        (a.out / "keys.json").write_bytes(json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8"))
+        write_new(a.out, {WORKLOAD_FILE: raw,
+                          "keys.json": json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8")})
     except Refused as exc:
         print(json.dumps({"status": "REFUSED", "detail": str(exc)}, ensure_ascii=False))
         return 2
