@@ -5,8 +5,8 @@
 > Ver `CLAUDE.md` e `AGENTS.md` para a referência versionada e os próximos passos.
 
 Runtime durável de agentes do Plan2Space: EventStore, outbox transacional, workers,
-adapters de CLI (Claude Code / Codex), supervisor, integração com GitHub,
-agendamento, idempotência e recuperação.
+adapters de CLI (Claude Code; Codex aposentado em 2026-12-11, ADR 0005), supervisor,
+integração com GitHub, agendamento, idempotência e recuperação.
 
 ## Fronteiras
 

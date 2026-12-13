@@ -10,6 +10,7 @@ from agent_runtime.agent_identity import (
     RETIRED_AGENTS,
     AgentIdentity,
     AgentRetired,
+    MalformedIdentity,
     OwnershipConflict,
     claim_task,
     current_owner,
@@ -141,6 +142,60 @@ def test_old_codex_facts_still_read_back_unchanged(store):
     assert json.loads(evs["AGENT_SESSION_REGISTERED"]["payload"]) == reg
     assert evs["TASK_OWNERSHIP_CLAIMED"]["producer"] == "codex"
     assert current_owner(store, "P2S-E-1") == claim
+
+
+def test_an_old_codex_payload_rebuilds_as_an_identity_for_reading(store):
+    payload = legacy_codex_fact(store, "AGENT_SESSION_REGISTERED")
+    who = AgentIdentity.from_recorded(payload)
+    assert who.agent == "codex" and who.session_id == "s2" and who.task_id == "P2S-E-1"
+
+
+@pytest.mark.parametrize("start", [register_session, claim_task])
+def test_a_rebuilt_codex_identity_still_cannot_start_anything(store, start):
+    who = AgentIdentity.from_recorded(legacy_codex_fact(store, "AGENT_SESSION_REGISTERED", task="P2S-E-2"))
+    before = len(store.events())
+    with pytest.raises(AgentRetired):
+        start(store, who)
+    assert len(store.events()) == before
+
+
+RECORDED = {"agent": "codex", "session_id": "s", "frente": "E", "worktree": "/w", "task_id": "t"}
+
+
+def test_rebuilding_rejects_an_unknown_agent():
+    with pytest.raises(MalformedIdentity, match="unknown agent"):
+        AgentIdentity.from_recorded({**RECORDED, "agent": "gemini"})
+
+
+@pytest.mark.parametrize("field", ["session_id", "frente", "worktree", "task_id"])
+def test_rebuilding_rejects_an_empty_field(field):
+    with pytest.raises(MalformedIdentity, match=f"{field} must be non-empty"):
+        AgentIdentity.from_recorded({**RECORDED, field: ""})
+
+
+@pytest.mark.parametrize("field", ["agent", "session_id", "frente", "worktree", "task_id"])
+def test_rebuilding_rejects_a_missing_field(field):
+    payload = {k: v for k, v in RECORDED.items() if k != field}
+    with pytest.raises(MalformedIdentity, match=f"lacks \\['{field}'\\]"):
+        AgentIdentity.from_recorded(payload)
+
+
+@pytest.mark.parametrize("field", ["agent", "session_id", "frente", "worktree", "task_id"])
+def test_rebuilding_rejects_a_non_string_field(field):
+    with pytest.raises(MalformedIdentity, match=f"must be strings: \\['{field}'\\]"):
+        AgentIdentity.from_recorded({**RECORDED, field: 7})
+
+
+@pytest.mark.parametrize("payload", [None, "codex", ["codex"]])
+def test_rebuilding_rejects_a_payload_that_is_not_a_mapping(payload):
+    with pytest.raises(MalformedIdentity, match="must be a mapping"):
+        AgentIdentity.from_recorded(payload)
+
+
+def test_a_malformed_identity_is_a_value_error_and_not_a_retirement():
+    with pytest.raises(ValueError) as exc:
+        AgentIdentity.from_recorded(None)
+    assert isinstance(exc.value, MalformedIdentity) and not isinstance(exc.value, AgentRetired)
 
 
 def test_a_task_an_old_codex_session_owns_keeps_its_single_owner(store):

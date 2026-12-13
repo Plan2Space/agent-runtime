@@ -3,8 +3,8 @@
 Engineering (before/after Local First): the ``usage`` block Claude Code writes on every assistant
 message of its session transcripts (``~/.claude/projects/*/*.jsonl``) — API-reported counts, so
 *measured*. A message split over several lines is counted once (``message.id`` + ``requestId``).
-Codex usage is not read yet: its sessions directory is empty on this machine, so it is reported as
-unknown by the caller, never as zero.
+Codex was retired on 2026-12-11 (ADR 0005) and starts no new sessions. Its usage before that is not
+read: its sessions directory is empty on this machine, so the caller reports it as unknown, never as zero.
 
 Production: only router ``TOKENS_CONSUMED`` facts with ``kind=cloud``. Measured and estimated are
 returned apart and never summed; local tokens are not cloud spend.
