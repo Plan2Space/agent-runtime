@@ -140,10 +140,17 @@ FORBIDDEN = {
 }
 
 
+# These tests judge the verdict, not the speed of the host: the limits are only a guard against a hang. With the
+# production ones (60 s per git call, 120 s per test run) a host shared by several gates has turned a correct change into
+# a failure (agent-runtime#122). A test that is about a time limit passes its own.
+HANG_GUARD_S = 600
+
+
 def _run(tmp_path, code, limits=None):
     be = _Scripted([[ToolCall("write_file", {"path": "src/calc/__init__.py", "content": code})], "all green"])
     ctx = RunContext(run_id="r", out_dir=tmp_path / "out", worktree=tmp_path / "wt")
-    return Harness(sampler_factory=NullSampler).run(_task(tmp_path), be, limits or Limits(max_attempts=1), ctx)
+    harness = Harness(sampler_factory=NullSampler, git_timeout_s=HANG_GUARD_S)
+    return harness.run(_task(tmp_path), be, limits or Limits(max_attempts=1, tool_timeout_s=HANG_GUARD_S), ctx)
 
 
 @pytest.mark.parametrize("name", list(FORBIDDEN))
