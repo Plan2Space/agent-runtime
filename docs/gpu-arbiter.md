@@ -85,6 +85,10 @@ sequenceDiagram
 
 Verificação por mutação (`E:\Claude\data\runs\p2s-gpu-safety\mutate.py`, telemetria, política, árbitro, slot e `procs`): cada defeito é injetado um de cada vez e o conjunto de testes precisa falhar. O resultado fica no relatório do PR.
 
+## Gerar a chave da sonda
+
+`python -m agent_runtime.gpu_probe_keys --out <dir> --model llama3.1:8b --num-ctx 8192` escreve, na própria máquina, `keys.json` e o workload "conversa" que `gpu_probe` lê. Não grava aprovação, não abre o árbitro e não carrega modelo. `flash_attn`, `kv_cache_type`, `num_parallel` e `num_batch` não vêm de API: saem do último load deste modelo, neste `num_ctx`, inteiro na GPU, no `server.log` (`server_source: server.log`); (só com uma sequência paralela e sem outra tag usando os mesmos pesos) — sem esse load, os quatro são declarados por `--flash-attn`, `--kv-cache-type`, `--num-parallel` e `--num-batch` (`server_source: declared`). Valor declarado errado vira `INVALID` na sonda: gasta uma tentativa aprovada, não cria prova. Arquivo existente com outro conteúdo nunca é sobrescrito: uma pasta por chave.
+
 ## Limites conhecidos
 
 - Sem consumidor: o executor local e a fila do agent-bar precisam usar `gpu_slot` (M3). Sem isso, nada é protegido.
