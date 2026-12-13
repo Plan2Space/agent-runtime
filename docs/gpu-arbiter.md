@@ -89,6 +89,12 @@ Verificação por mutação (`E:\Claude\data\runs\p2s-gpu-safety\mutate.py`, tel
 
 `python -m agent_runtime.gpu_probe_keys --out <dir> --model llama3.1:8b --num-ctx 8192` escreve, na própria máquina, `keys.json` e o workload "conversa" que `gpu_probe` lê. Não grava aprovação, não abre o árbitro e não carrega modelo. `flash_attn`, `kv_cache_type`, `num_parallel` e `num_batch` não vêm de API: saem do último load deste modelo, neste `num_ctx`, inteiro na GPU, no `server.log` (`server_source: server.log`); (só com uma sequência paralela e sem outra tag usando os mesmos pesos) — sem esse load, os quatro são declarados por `--flash-attn`, `--kv-cache-type`, `--num-parallel` e `--num-batch` (`server_source: declared`). Valor declarado errado vira `INVALID` na sonda: gasta uma tentativa aprovada, não cria prova. Arquivo existente com outro conteúdo nunca é sobrescrito: uma pasta por chave.
 
+Para o modo com ferramentas, `--workload ferramentas --engine-root <motor>` escreve o segundo workload: o system prompt do laço local, um pedido de build e as definições de ferramentas do próprio motor (`p2s_engine.tool_definitions`; nenhuma ferramenta é executada). É outra chave, com outra prova.
+
+## Laço local com prova
+
+`python -m agent_runtime.local_tool_loop … --keys keys.json --model-key-id <id> --build-key-id <id> --render-key-id <id>` pede cada lease com `proof=`. Os ids saem dos `keys.json` das sondas; nenhum pico é declarado. Os tamanhos continuam vindo de `--lease-*` e o árbitro recusa o que for menor que o pico provado mais a margem (o maior entre 10 % e 512 MiB). Antes de qualquer lease o laço compara as chaves com a máquina (modelo, digest, `num_ctx`, Ollama, driver) e a chave de render com o `engine` do render_spec; depois do trabalho, com as quatro opções do servidor no `server.log` e com as versões de SketchUp/V-Ray do manifest. Diferença: `PROOF_MISMATCH`. Falta de memória (resposta do Ollama, saída do motor ou log do V-Ray): `report_oom`, que esfria o workload e revoga a prova, e a sessão termina em `GPU_OOM`. Não são conferidos: a `scene_class` da chave do motor e as opções de um modelo que já estava carregado.
+
 ## Limites conhecidos
 
 - Sem consumidor: o executor local e a fila do agent-bar precisam usar `gpu_slot` (M3). Sem isso, nada é protegido.

@@ -1,4 +1,6 @@
-"""Writes, on this machine, the files ``gpu_probe`` reads: ``keys.json`` and the "conversa" workload.
+"""Writes, on this machine, the files ``gpu_probe`` reads: ``keys.json`` and one workload: "conversa", or
+"ferramentas" (``--workload ferramentas --engine-root <checkout>``: the local tool loop's system prompt, one build
+request and the engine's own tool definitions).
 
 It records no approval, never opens the arbiter and loads no model: it asks Ollama (loopback) for its version, tags and
 show, and nvidia-smi for the GPU and driver. Each key still needs its own named approval before a probe.
@@ -27,13 +29,12 @@ import subprocess
 from pathlib import Path
 
 from .gpu.peak import ProbeKey
-from .gpu_probe import WORKLOAD_NAME, Ollama, Refused, loaded_config
+from .gpu_probe import TOOLS_WORKLOAD_NAME, WORKLOAD_NAME, Ollama, Refused, loaded_config
 
 LOAD_MARK = 'msg="starting llama-server"'
 BLOB = re.compile(r"sha256-([0-9a-f]{64})")
 FIELDS = ("flash_attn", "kv_cache_type", "num_parallel", "num_batch")
 KV_TYPES = ("f16", "q8_0", "q4_0")
-WORKLOAD_FILE = "workload-conversa.json"
 
 WORKLOAD = {   # what the app asks in a plain message: the model alone, no tools, no SketchUp or V-Ray
     "schema": "p2s.peak_probe_workload.v1",
@@ -48,6 +49,22 @@ WORKLOAD = {   # what the app asks in a plain message: the model alone, no tools
     "stream": False,
     "alone": "nenhum outro modelo, SketchUp ou V-Ray carregado; sem gate nem render em paralelo",
 }
+
+
+def tools_workload(engine_root: Path | None, engine_python: str | None) -> dict:
+    """What the local tool loop asks with tools: its system prompt, a build of its first fixture, the engine's tools."""
+    from .local_tool_loop import DEFAULT_FIXTURES, SYSTEM, TOOLS, EngineCli
+
+    if engine_root is None:
+        raise Refused(f"the {TOOLS_WORKLOAD_NAME} workload needs --engine-root: its tools are the engine's")
+    answer = EngineCli(engine_root, python=engine_python).tools(list(TOOLS))
+    tools = answer.get("tools") or []
+    if answer.get("status") != "OK" or len(tools) != len(TOOLS):
+        raise Refused(f"the engine did not offer {list(TOOLS)}")
+    prompt = f"Construa no SketchUp a fixture {DEFAULT_FIXTURES[0].fixture_path}."
+    return {**WORKLOAD, "name": TOOLS_WORKLOAD_NAME, "tools": tools,
+            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+            "alone": "o modelo com as ferramentas; nenhuma ferramenta é executada e nada mais está na GPU"}
 
 
 def gpu_and_driver() -> tuple[str, str]:
@@ -109,14 +126,15 @@ def build(ollama, a) -> tuple[dict, bytes]:
     declared = {"flash_attn": None if a.flash_attn is None else a.flash_attn == "on",
                 "kv_cache_type": a.kv_cache_type, "num_parallel": a.num_parallel, "num_batch": a.num_batch}
     settings, source = server_settings(from_log(log, blob, a.num_ctx), declared, shared)
-    raw = json.dumps(WORKLOAD, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    workload = WORKLOAD if a.workload == WORKLOAD_NAME else tools_workload(a.engine_root, a.engine_python)
+    raw = json.dumps(workload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     gpu, driver = gpu_and_driver()
     version = ollama.version()
     key = ProbeKey(model=a.model, digest=tag["digest"], num_ctx=a.num_ctx, driver=driver, ollama_version=version,
                    workload_sha256=hashlib.sha256(raw).hexdigest(), **settings)
-    doc = {"workloads": {WORKLOAD_NAME: {"sha256": key.workload_sha256, "file": WORKLOAD_FILE}},
+    doc = {"workloads": {a.workload: {"sha256": key.workload_sha256, "file": f"workload-{a.workload}.json"}},
            "gpu": gpu, "driver": driver, "ollama_version": version,
-           "keys": [{"workload": WORKLOAD_NAME, "key": dataclasses.asdict(key), "key_id": key.id(),
+           "keys": [{"workload": a.workload, "key": dataclasses.asdict(key), "key_id": key.id(),
                      "server_source": source}]}
     return doc, raw
 
@@ -131,10 +149,13 @@ def write_new(out: Path, files: dict[str, bytes]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Write the GPU-R17 probe key of the 'conversa' workload. Records nothing.")
+    ap = argparse.ArgumentParser(description="Write the GPU-R17 probe key of a model workload. Records nothing.")
     ap.add_argument("--out", required=True, type=Path, help="directory for keys.json and the workload file")
     ap.add_argument("--model", required=True)
     ap.add_argument("--num-ctx", required=True, type=int)
+    ap.add_argument("--workload", choices=(WORKLOAD_NAME, TOOLS_WORKLOAD_NAME), default=WORKLOAD_NAME)
+    ap.add_argument("--engine-root", type=Path, help="engine checkout, for the ferramentas workload")
+    ap.add_argument("--engine-python")
     ap.add_argument("--ollama", default="http://127.0.0.1:11434")
     ap.add_argument("--server-log", type=Path,
                     default=Path(os.environ.get("LOCALAPPDATA", ".")) / "Ollama" / "server.log")
@@ -145,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         doc, raw = build(Ollama(a.ollama), a)
-        write_new(a.out, {WORKLOAD_FILE: raw,
+        write_new(a.out, {f"workload-{a.workload}.json": raw,
                           "keys.json": json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8")})
     except Refused as exc:
         print(json.dumps({"status": "REFUSED", "detail": str(exc)}, ensure_ascii=False))

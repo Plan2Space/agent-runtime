@@ -424,3 +424,24 @@ def test_the_unload_is_waited_for_even_when_the_memory_already_looks_free(world)
     load: list = []
     out = run(world, ollama, sleep=sleep)
     assert out["verdict"] == "PROVEN", out
+
+
+TOOLS_WORKLOAD = {**WORKLOAD, "name": "ferramentas", "tools": [{"type": "function", "function": {"name": "build_room"}}]}
+TOOLS_BYTES = json.dumps(TOOLS_WORKLOAD, sort_keys=True).encode()
+
+
+def test_the_tools_workload_sends_its_tools_and_is_proven_under_its_own_key(world):
+    ollama = Ollama(world[1], world[3])
+    k = key(workload_sha256=hashlib.sha256(TOOLS_BYTES).hexdigest())
+    approve(world[0], k)
+    out = run(world, ollama, k, workload=TOOLS_WORKLOAD, workload_bytes=TOOLS_BYTES)
+    assert out["verdict"] == "PROVEN", out
+    assert next(p for n, p in ollama.calls if n == "chat")["tools"] == TOOLS_WORKLOAD["tools"]
+
+
+def test_a_tools_workload_without_tools_is_refused(world):
+    ollama = Ollama(world[1], world[3])
+    empty = {**TOOLS_WORKLOAD, "tools": []}
+    raw = json.dumps(empty, sort_keys=True).encode()
+    out = run(world, ollama, key(workload_sha256=hashlib.sha256(raw).hexdigest()), workload=empty, workload_bytes=raw)
+    assert out["status"] == "REFUSED" and ollama.calls == []

@@ -200,3 +200,26 @@ def test_more_than_one_gpu_is_refused(monkeypatch):
     monkeypatch.setattr(gk.subprocess, "run", lambda *a, **kw: two)
     with pytest.raises(gk.Refused, match="one GPU"):
         gk.gpu_and_driver()
+
+
+def test_the_tools_workload_is_what_the_loop_sends_with_the_engines_tools(run, monkeypatch, tmp_path):
+    from agent_runtime import local_tool_loop as loop
+
+    tools = [{"type": "function", "function": {"name": n}} for n in loop.TOOLS]
+    monkeypatch.setattr(loop.EngineCli, "tools", lambda self, names: {"status": "OK", "tools": tools})
+    code, said, out = run(load(), extra=["--workload", "ferramentas", "--engine-root", str(tmp_path)])
+    assert code == 0, said
+    doc = keys_doc(out)
+    workload = json.loads((out / doc["workloads"]["ferramentas"]["file"]).read_bytes())
+    assert workload["tools"] == tools and workload["messages"][0] == {"role": "system", "content": loop.SYSTEM}
+    assert workload["options"]["num_predict"] == 256 and doc["keys"][0]["workload"] == "ferramentas"
+
+
+@pytest.mark.parametrize("answer", [None, {"status": "OK", "tools": []}])
+def test_without_the_engines_tools_no_tools_key_is_written(run, monkeypatch, tmp_path, answer):
+    from agent_runtime import local_tool_loop as loop
+
+    monkeypatch.setattr(loop.EngineCli, "tools", lambda self, names: answer)
+    extra = ["--workload", "ferramentas"] + (["--engine-root", str(tmp_path)] if answer else [])
+    code, said, out = run(load(), extra=extra)
+    assert code == 2 and not out.exists()
