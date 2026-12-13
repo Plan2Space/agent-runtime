@@ -15,6 +15,13 @@ One turn = one user prompt:
    through its model channel (``--via tool-cli`` / request mode), with cloud provider variables removed from its
    environment.
 
+A lease is admitted by the recorded proof of its key (GPU-R06/R17): ``Proofs`` holds the model's ``ProbeKey`` and
+the build's and render's ``EngineKey``, read from ``keys.json``; no peak is ever declared. Before any lease the
+keys are compared with this machine (model, digest, ``num_ctx``, Ollama and driver versions); a render key also
+with the render spec; after a run with the server settings in Ollama's ``server.log`` and the SketchUp/V-Ray
+versions in the manifest. A difference ends the session (``PROOF_MISMATCH``). An out-of-memory is reported to the
+arbiter (``report_oom``: cool-off and revocation of the proof) and ends the session (``GPU_OOM``).
+
 Every failure is a ``LocalOnlyError`` with a code; a session that fails stops and is recorded. Nothing retries
 the model, switches model or provider, or calls anything but the loopback endpoint and the engine CLI. The record
 (``p2s.local_tool_loop.v1``) carries the model digest, ``num_ctx``, the tools' sha256, the fixture, each lease and
@@ -22,7 +29,9 @@ each unload. Visual verdicts are never made here (``PENDING_HUMAN``).
 
 Declared limits: a timed-out engine subprocess is killed, but a SketchUp it started is not (the engine closes its
 own PID; this module never ends a process it did not start). The lease sizes are what the caller declares in
-``LeasePlan`` with their ``basis``; nothing here measures them.
+``LeasePlan`` with their ``basis``; nothing here measures them, and the arbiter refuses one below the proven peak
+of its key plus its margin. ``scene_class`` of an engine key is not checked against the fixture, and a load that
+the server log does not show (a model already resident) has its settings unchecked.
 """
 from __future__ import annotations
 
@@ -45,7 +54,11 @@ from urllib.parse import urlsplit
 from .agents.tools import _SECRET_ENV, Bounded, run_bounded, scrubbed_env
 from .durable_file import write_durable
 from .gpu import GpuArbiter, GpuRefused, SlotHandle, gpu_slot
+from .gpu.peak import EngineKey, ProbeKey
+from .gpu_engine_probe import OUT_OF_MEMORY as ENGINE_OOM
 from .gpu_job import lease_span_id
+from .gpu_probe import OUT_OF_MEMORY as MODEL_OOM
+from .gpu_probe import loaded_config, nvidia_driver
 from .run_counts import MANIFEST, verification
 
 SCHEMA = "p2s.local_tool_loop.v1"
@@ -134,6 +147,42 @@ class LeasePlan:
             raise ValueError("basis must say where the lease sizes come from (measured fixture, estimate...)")
 
 
+@dataclass(frozen=True)
+class Proofs:
+    """The keys whose recorded peaks admit the leases. A missing one leaves that lease unproven: the arbiter refuses."""
+    model: ProbeKey | None = None
+    build: EngineKey | None = None
+    render: EngineKey | None = None
+
+
+def load_proofs(files: Sequence[Path], *, model: str | None = None, build: str | None = None,
+                render: str | None = None) -> Proofs:
+    """The keys named by id, out of the ``keys.json`` files of the probe drivers. ``ValueError`` when an id is not
+    there, is not the id of its own fields, or names a key of another kind."""
+    entries: dict[str, dict] = {}
+    for path in files:
+        try:
+            for e in json.loads(Path(path).read_text(encoding="utf-8"))["keys"]:
+                entries[e["key_id"]] = e["key"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"{path} is not a keys.json: {exc!r}") from exc
+
+    def key(kid: str | None, what: str):
+        if kid is None:
+            return None
+        if kid not in entries:
+            raise ValueError(f"no key {kid[:12]} for {what} in the keys files")
+        try:
+            found = ProbeKey(**entries[kid]) if what == "model" else EngineKey(**entries[kid])
+        except TypeError as exc:
+            raise ValueError(f"key {kid[:12]} is not a {what} key: {exc}") from exc
+        if found.id() != kid or (what != "model" and found.kind != what):
+            raise ValueError(f"key {kid[:12]} is not the {what} key it was asked as")
+        return found
+
+    return Proofs(key(model, "model"), key(build, "build"), key(render, "render"))
+
+
 def _norm(rel: str) -> str:
     return str(PurePosixPath(str(rel).replace("\\", "/")))
 
@@ -180,6 +229,9 @@ class OllamaHttp:
 
     def tags(self) -> dict:
         return self._call("GET", "/api/tags", None, self._timeout)
+
+    def version(self) -> dict:
+        return self._call("GET", "/api/version", None, self._timeout)
 
     def ps(self) -> dict:
         return self._call("GET", "/api/ps", None, self._timeout)
@@ -228,6 +280,8 @@ class EngineCli:
         try:
             doc = json.loads(done.stdout)
         except ValueError as exc:
+            if ENGINE_OOM.search(f"{done.stdout}\n{done.stderr}"):
+                raise LocalOnlyError("GPU_OOM", f"{kind} ran out of memory (exit {done.exit_code})") from exc
             raise LocalOnlyError("ENGINE_FAILED", f"{kind} printed no JSON (exit {done.exit_code})") from exc
         if not isinstance(doc, dict):
             raise LocalOnlyError("ENGINE_FAILED", f"{kind} printed {type(doc).__name__}, not an object")
@@ -271,7 +325,8 @@ class LocalToolLoop:
                  tools_sha256: str | None = None, gpu_wait_s: float = 900.0, heartbeat_s: float | None = None,
                  unload_poll_s: float = 0.5, unload_timeout_s: float = 30.0,
                  sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
-                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), proofs: Proofs = Proofs(),
+                 driver_version: Callable[[], str] = nvidia_driver, server_log: Path | None = None):
         check_model_name(model)
         if isinstance(num_ctx, bool) or not isinstance(num_ctx, int) or num_ctx <= 0:
             raise ValueError(f"num_ctx must be a positive integer, got {num_ctx!r}")
@@ -283,6 +338,8 @@ class LocalToolLoop:
         self.gpu_wait_s, self.unload_poll_s, self.unload_timeout_s = gpu_wait_s, unload_poll_s, unload_timeout_s
         self.heartbeat_s = heartbeat_s if heartbeat_s is not None else arbiter.lease_seconds / 3
         self._sleep, self._mono, self._now = sleep, monotonic, now
+        self.proofs, self._driver_version = proofs, driver_version
+        self.server_log = None if server_log is None else Path(server_log)
         self.fixtures = {_norm(f.fixture_path): self._check_fixture(f) for f in fixtures}
         if not self.fixtures:
             raise ValueError("at least one fixture plan")
@@ -305,12 +362,13 @@ class LocalToolLoop:
 
     # -------------------------------------------------------------------------------------------- GPU
     @contextmanager
-    def _lease(self, rec: dict, workload: str, mib: float) -> Iterator[SlotHandle]:
+    def _lease(self, rec: dict, workload: str, mib: float,
+               proof: ProbeKey | EngineKey | None) -> Iterator[SlotHandle]:
         t0 = self._mono()
         while True:
             stack = ExitStack()
             try:
-                slot = stack.enter_context(gpu_slot(self.arbiter, self.owner, workload, mib,
+                slot = stack.enter_context(gpu_slot(self.arbiter, self.owner, workload, mib, proof=proof,
                                                     heartbeat_s=self.heartbeat_s))
                 break
             except GpuRefused as exc:
@@ -322,11 +380,17 @@ class LocalToolLoop:
                 self._sleep(min(max(exc.retry_after_s, 1.0), 30.0, self.gpu_wait_s - waited))
         lease = slot.lease
         entry = {"workload": workload, "vram_mib": mib, "gpu_uuid": lease.gpu_uuid, "token": lease.token,
-                 "waited_s": round(self._mono() - t0, 3), "lost": False}
+                 "proof_key": None if proof is None else proof.id(), "waited_s": round(self._mono() - t0, 3),
+                 "lost": False}
         rec["leases"].append(entry)
         try:
             with stack:
-                yield slot
+                try:
+                    yield slot
+                except LocalOnlyError as exc:
+                    if exc.code == "GPU_OOM":
+                        rec["oom"].append({"workload": workload, "cool_off_s": self.arbiter.report_oom(workload)})
+                    raise
                 entry["lost"] = slot.lost or not slot.still_valid()     # fencing AFTER the work too: lost or taken over
         finally:
             done = slot.released        # what the release measured; the GPU stays on hold until the VRAM is back
@@ -337,6 +401,90 @@ class LocalToolLoop:
     def _fence(slot: SlotHandle, what: str) -> None:
         if not slot.still_valid():
             raise LocalOnlyError("LEASE_LOST", f"the GPU lease is no longer valid before {what}")
+
+    # -------------------------------------------------------------------------------------------- proofs
+    def _check_proofs(self, rec: dict) -> None:
+        """Before any lease: a key of another setup proves nothing about this one."""
+        p = self.proofs
+        keys = [k for k in (p.model, p.build, p.render) if k is not None]
+        if not keys:
+            return
+        try:
+            driver = self._driver_version()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise LocalOnlyError("PROOF_MISMATCH", f"the driver version cannot be read: {exc}") from exc
+        wrong = [f"{k.model}: driver is {driver}, the key says {k.driver}" for k in keys if k.driver != driver]
+        if key := p.model:
+            version = (self._ollama(rec, self.ollama.version) or {}).get("version")
+            tags = (self._ollama(rec, self.ollama.tags) or {}).get("models") or []
+            if (key.model, key.num_ctx) != (self.model, self.num_ctx):
+                wrong.append(f"the model key is of {key.model} at {key.num_ctx}, the session is {self.model} "
+                             f"at {self.num_ctx}")
+            if version != key.ollama_version:
+                wrong.append(f"Ollama is {version}, the key says {key.ollama_version}")
+            if not any(m.get("name") == self.model and m.get("digest") == key.digest for m in tags):
+                wrong.append(f"{self.model} is not installed with the digest of the key")
+            if self.server_log is not None and not self.server_log.is_file():
+                wrong.append(f"server.log not found at {self.server_log}: the load cannot be checked")
+        if wrong:
+            raise LocalOnlyError("PROOF_MISMATCH", "; ".join(wrong))
+
+    def _check_load(self, offset: int) -> None:
+        """The server settings of the loads made since ``offset``, against the model key."""
+        with open(self.server_log, "rb") as f:
+            f.seek(offset)
+            loads, seen = loaded_config(f.read().decode("utf-8", errors="replace"))
+        wrong = [f"{f}: key {getattr(self.proofs.model, f)}, loaded {seen[f]}"
+                 for f in ("num_parallel", "num_ctx", "num_batch", "kv_cache_type", "flash_attn")
+                 if f in seen and seen[f] != getattr(self.proofs.model, f)]
+        if loads and wrong:
+            raise LocalOnlyError("PROOF_MISMATCH", "the load differs from the model key: " + "; ".join(wrong))
+
+    def _check_render_key(self, plan: FixturePlan) -> None:
+        key = self.proofs.render
+        if key is None:
+            return
+        engine = json.loads((self.root / plan.render_spec).read_text(encoding="utf-8")).get("engine") or {}
+        device, preset = engine.get("kind") or "cpu", f"noise{engine.get('noise_threshold')}"
+        if device != key.render_device or (device == "gpu_rtx" and preset != key.preset):
+            raise LocalOnlyError("PROOF_MISMATCH", f"{plan.render_spec} renders on {device} ({preset}), the render "
+                                                   f"key is of {key.render_device} ({key.preset})")
+
+    def _check_versions(self, kind: str, res: dict) -> None:
+        """What the run's manifest says it used, against the engine key; a manifest without it is left as it is."""
+        key = self.proofs.build if kind == "build" else self.proofs.render
+        run_dir = res.get("run_dir")
+        if key is None or not isinstance(run_dir, str) or not _inside(Path(run_dir), self.root / "runs"):
+            return
+        try:
+            doc = json.loads((Path(run_dir) / MANIFEST[kind]).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        info = doc.get("sketchup" if kind == "build" else "export") or {}
+        used = {"sketchup_version": info.get("version" if kind == "build" else "sketchup_version"),
+                "vray_version": info.get("vray_version") if kind == "render" else None}
+        wrong = [f"{f}: key {getattr(key, f)}, run {v}" for f, v in used.items()
+                 if v is not None and str(v) != str(getattr(key, f))]
+        if wrong:
+            raise LocalOnlyError("PROOF_MISMATCH", f"{kind}: " + "; ".join(wrong))
+
+    def _engine(self, kind: str, run_id: str, call: Callable[[], dict]) -> dict:
+        """One engine run; a failed one that ran out of memory, by its answer or its V-Ray logs, is ``GPU_OOM``."""
+        renders = self.root / "runs" / run_id / "renders"
+        try:
+            res = call()
+        except LocalOnlyError as exc:
+            if exc.code != "GPU_OOM" and exc.code != "ENGINE_KILL_FAILED" and self._oom_in("", renders):
+                raise LocalOnlyError("GPU_OOM", f"{kind} ran out of memory ({exc.code})") from exc
+            raise
+        if (res.get("status") != "OK" or res.get("verdict") != "PASS") and self._oom_in(json.dumps(res), renders):
+            raise LocalOnlyError("GPU_OOM", f"{kind} ran out of memory")
+        return res
+
+    @staticmethod
+    def _oom_in(answer: str, renders: Path) -> bool:
+        texts = [answer, *(p.read_text(encoding="utf-8", errors="replace") for p in renders.glob("*.vray.log"))]
+        return any(ENGINE_OOM.search(t) for t in texts)
 
     # -------------------------------------------------------------------------------------------- Ollama
     def _ollama(self, rec: dict, fn: Callable[..., Any], *args: Any) -> Any:
@@ -378,8 +526,10 @@ class LocalToolLoop:
         return out
 
     def _ask(self, rec: dict, tools: list[dict], prompt: str) -> dict:
-        with self._lease(rec, "ollama", self.leases.ollama_mib) as slot:
+        with self._lease(rec, "ollama", self.leases.ollama_mib, self.proofs.model) as slot:
             self._fence(slot, "loading the model")
+            checked_log = self.proofs.model is not None and self.server_log is not None
+            offset = self.server_log.stat().st_size if checked_log else 0
             try:
                 reply = self._ollama(rec, self.ollama.chat, {
                     "model": self.model, "stream": False, "tools": tools, "options": {"num_ctx": self.num_ctx},
@@ -391,13 +541,20 @@ class LocalToolLoop:
                 if ctx != self.num_ctx:
                     raise LocalOnlyError("CONTEXT_MISMATCH", f"asked num_ctx {self.num_ctx}, /api/ps shows {ctx}")
                 rec["model"].update(digest=loaded.get("digest"), context_length=ctx)
+                if checked_log:
+                    self._check_load(offset)
                 if slot.lost:
                     raise LocalOnlyError("LEASE_LOST", "the GPU lease was lost during the chat")
+            except LocalOnlyError as exc:
+                if exc.code == "OLLAMA_UNAVAILABLE" and MODEL_OOM.search(exc.message):
+                    raise LocalOnlyError("GPU_OOM", f"the model ran out of memory: {exc.message}") from exc
+                raise
             finally:
                 unload = self._unload(rec)
                 rec["unloads"].append(unload)
             if not unload["confirmed"]:
                 raise LocalOnlyError("UNLOAD_NOT_CONFIRMED", f"{self.model} still in /api/ps after keep_alive 0")
+        self.arbiter.clear_oom("ollama")
         return (reply or {}).get("message") or {}
 
     # -------------------------------------------------------------------------------------------- tool call
@@ -500,7 +657,7 @@ class LocalToolLoop:
             "model": {"name": self.model, "digest": None, "num_ctx": self.num_ctx, "context_length": None},
             "endpoints_called": [], "tools_sha256": None, "engine": None, "fixture": None,
             "fixtures_allowed": [f.ref for f in self.fixtures.values()], "lease_plan": asdict(self.leases),
-            "leases": [], "unloads": [], "turns": [], "visual_verdict": "PENDING_HUMAN",
+            "leases": [], "unloads": [], "oom": [], "turns": [], "visual_verdict": "PENDING_HUMAN",
             "local_only": {"fallback": None, "engine_env_removed": None}}
         try:
             self._session(rec, prompts)
@@ -529,6 +686,7 @@ class LocalToolLoop:
             raise LocalOnlyError("TOOLS_DIGEST_MISMATCH", f"tools hash to {digest}; engine said {res.get('digest')}, "
                                                           f"pin {self.tools_pin}")
         rec["tools_sha256"] = digest
+        self._check_proofs(rec)
         show = self._ollama(rec, self.ollama.show, self.model) or {}
         if show.get("remote_host") or show.get("remote_model"):
             raise LocalOnlyError("CLOUD_MODEL_REFUSED", f"Ollama serves {self.model} from a remote host")
@@ -551,12 +709,14 @@ class LocalToolLoop:
             if name == "build_room":
                 turn["overridden"] = self._split(args, _BUILD_KEYS)
                 plan = self._build_plan(args)
-                with self._lease(rec, "sketchup", self.leases.build_mib) as slot:
+                with self._lease(rec, "sketchup", self.leases.build_mib, self.proofs.build) as slot:
                     self._fence(slot, "opening SketchUp")
-                    res = self.engine.build(plan.fixture_path, out_dir, run_id)
+                    res = self._engine("build", run_id, lambda: self.engine.build(plan.fixture_path, out_dir, run_id))
                 turn["engine"] = res
                 turn["verification"] = self._verification(res, "build")
                 self._check_result("build", res)
+                self.arbiter.clear_oom("sketchup")
+                self._check_versions("build", res)
                 skp = self._skp_of(res)
                 last = {"plan": plan, "run_id": res.get("run_id", run_id), "skp_rel": self._rel(skp)}
                 builds[last["skp_rel"]] = last
@@ -565,17 +725,20 @@ class LocalToolLoop:
                 turn["overridden"] = self._split(args, _RENDER_KEYS)
                 build, cams = self._render_plan(args, builds)
                 plan = build["plan"]
-                with self._lease(rec, "vray", self.leases.render_mib) as slot:
+                self._check_render_key(plan)
+                with self._lease(rec, "vray", self.leases.render_mib, self.proofs.render) as slot:
                     self._fence(slot, "opening V-Ray")
                     lease = slot.lease
-                    res = self.engine.render(
+                    res = self._engine("render", run_id, lambda: self.engine.render(
                         render_spec=plan.render_spec, skp=build["skp_rel"], out_dir=out_dir, run_id=run_id,
                         cameras=cams, slot=lease_span_id(lease), parent_run_id=build["run_id"],
                         requested_by={"provider": "ollama", "model_id": self.model,
-                                      "model_digest": rec["model"]["digest"]})
+                                      "model_digest": rec["model"]["digest"]}))
                 turn["engine"] = res
                 turn["verification"] = self._verification(res, "render")
                 self._check_result("render", res)
+                self.arbiter.clear_oom("vray")
+                self._check_versions("render", res)
             if rec["leases"][-1]["lost"]:
                 raise LocalOnlyError("LEASE_LOST", f"the GPU lease was lost during turn {n}")
 
@@ -608,6 +771,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--lease-render", required=True, type=float)
     ap.add_argument("--lease-basis", required=True, help="what backs the lease sizes (measured fixture or estimate)")
     ap.add_argument("--tools-sha256", help="refuse if the engine's tool definitions hash differently")
+    ap.add_argument("--keys", action="append", default=[], type=Path, help="keys.json of a probe (repeatable)")
+    ap.add_argument("--model-key-id", help="the proven key of the model lease")
+    ap.add_argument("--build-key-id", help="the proven key of the build lease")
+    ap.add_argument("--render-key-id", help="the proven key of the render lease")
+    ap.add_argument("--server-log", type=Path,
+                    default=Path(os.environ.get("LOCALAPPDATA", ".")) / "Ollama" / "server.log")
     a = ap.parse_args(argv)
     arbiter, why = open_arbiter(a.gpu_arbiter_db)
     if arbiter is None:
@@ -620,7 +789,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             arbiter=arbiter, ollama=OllamaHttp(a.ollama), engine=EngineCli(a.engine_root, python=a.engine_python),
             engine_root=a.engine_root, model=a.model, num_ctx=a.num_ctx, fixtures=DEFAULT_FIXTURES,
             leases=LeasePlan(a.lease_ollama, a.lease_build, a.lease_render, a.lease_basis),
-            record_dir=a.record_dir, owner=f"local-tool-loop:{a.session}", tools_sha256=a.tools_sha256)
+            record_dir=a.record_dir, owner=f"local-tool-loop:{a.session}", tools_sha256=a.tools_sha256,
+            proofs=load_proofs(a.keys, model=a.model_key_id, build=a.build_key_id, render=a.render_key_id),
+            server_log=a.server_log)
     except (LocalOnlyError, ValueError, OSError) as exc:
         error = ({"code": exc.code, "message": exc.message} if isinstance(exc, LocalOnlyError)
                  else {"code": "INVALID_CONFIGURATION", "message": f"{exc.__class__.__name__}: {exc}"})
