@@ -17,8 +17,8 @@ One turn = one user prompt:
 
 A lease is admitted by the recorded proof of its key (GPU-R06/R17): ``Proofs`` holds the model's ``ProbeKey`` and
 the build's and render's ``EngineKey``, read from ``keys.json``; no peak is ever declared. Before any lease the
-keys are compared with this machine (model, digest, ``num_ctx``, Ollama and driver versions); a render key also
-with the render spec; after a run with the server settings in Ollama's ``server.log`` and the SketchUp/V-Ray
+keys are compared with this machine (model, digest, ``num_ctx``, workload hash, Ollama and driver versions); a
+render key also with the render spec and each asked camera's resolution; after a run with the server settings in Ollama's ``server.log`` and the SketchUp/V-Ray
 versions in the manifest. A difference ends the session (``PROOF_MISMATCH``). An out-of-memory is reported to the
 arbiter (``report_oom``: cool-off and revocation of the proof) and ends the session (``GPU_OOM``).
 
@@ -30,11 +30,12 @@ each unload. Visual verdicts are never made here (``PENDING_HUMAN``).
 Declared limits: a timed-out engine subprocess is killed, but a SketchUp it started is not (the engine closes its
 own PID; this module never ends a process it did not start). The lease sizes are what the caller declares in
 ``LeasePlan`` with their ``basis``; nothing here measures them, and the arbiter refuses one below the proven peak
-of its key plus its margin. ``scene_class`` of an engine key is not checked against the fixture, and a load that
-the server log does not show (a model already resident) has its settings unchecked.
+of its key plus its margin. ``scene_class`` of an engine key is not checked against the fixture, and a model that
+was already resident has the server settings of its load unchecked.
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -58,7 +59,8 @@ from .gpu.peak import EngineKey, ProbeKey
 from .gpu_engine_probe import OUT_OF_MEMORY as ENGINE_OOM
 from .gpu_job import lease_span_id
 from .gpu_probe import OUT_OF_MEMORY as MODEL_OOM
-from .gpu_probe import loaded_config, nvidia_driver
+from .gpu_probe import _mismatch, loaded_config, nvidia_driver
+from .gpu_probe_keys import loop_prompt, tools_workload_bytes
 from .run_counts import MANIFEST, verification
 
 SCHEMA = "p2s.local_tool_loop.v1"
@@ -79,10 +81,11 @@ SYSTEM = ("Você opera o motor Plan2Space. Para cada pedido, chame exatamente UM
 
 
 class LocalOnlyError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, oom: bool = False):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+        self.oom = oom or code == "GPU_OOM"      # reported to the arbiter, whatever the code says
 
 
 # ------------------------------------------------------------------------------------------------ guards
@@ -213,7 +216,10 @@ class OllamaHttp:
             resp = conn.getresponse()
             raw = resp.read()
             if resp.status != 200:
-                why = raw.decode("utf-8", errors="replace").strip()[:300]
+                body_text = raw.decode("utf-8", errors="replace").strip()
+                why, sign = body_text[:300], MODEL_OOM.search(body_text)
+                if sign and sign.group(0) not in why:       # the sign of an OOM must survive the cut
+                    why = f"{why} ... {sign.group(0)}"
                 raise LocalOnlyError("OLLAMA_UNAVAILABLE", f"{method} {path} answered HTTP {resp.status}: {why}")
             return json.loads(raw.decode("utf-8")) if raw.strip() else {}
         except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -388,7 +394,7 @@ class LocalToolLoop:
                 try:
                     yield slot
                 except LocalOnlyError as exc:
-                    if exc.code == "GPU_OOM":
+                    if exc.oom:
                         rec["oom"].append({"workload": workload, "cool_off_s": self.arbiter.report_oom(workload)})
                     raise
                 entry["lost"] = slot.lost or not slot.still_valid()     # fencing AFTER the work too: lost or taken over
@@ -403,7 +409,7 @@ class LocalToolLoop:
             raise LocalOnlyError("LEASE_LOST", f"the GPU lease is no longer valid before {what}")
 
     # -------------------------------------------------------------------------------------------- proofs
-    def _check_proofs(self, rec: dict) -> None:
+    def _check_proofs(self, rec: dict, tools: list[dict]) -> None:
         """Before any lease: a key of another setup proves nothing about this one."""
         p = self.proofs
         keys = [k for k in (p.model, p.build, p.render) if k is not None]
@@ -420,6 +426,9 @@ class LocalToolLoop:
             if (key.model, key.num_ctx) != (self.model, self.num_ctx):
                 wrong.append(f"the model key is of {key.model} at {key.num_ctx}, the session is {self.model} "
                              f"at {self.num_ctx}")
+            asked = hashlib.sha256(tools_workload_bytes(SYSTEM, tools, loop_prompt())).hexdigest()
+            if key.workload_sha256 != asked:
+                wrong.append("the model key is of another workload than this loop with these tools")
             if version != key.ollama_version:
                 wrong.append(f"Ollama is {version}, the key says {key.ollama_version}")
             if not any(m.get("name") == self.model and m.get("digest") == key.digest for m in tags):
@@ -429,22 +438,30 @@ class LocalToolLoop:
         if wrong:
             raise LocalOnlyError("PROOF_MISMATCH", "; ".join(wrong))
 
-    def _check_load(self, offset: int) -> None:
-        """The server settings of the loads made since ``offset``, against the model key."""
+    def _check_load(self, offset: int, resident: bool) -> None:
+        """The load made since ``offset``, against the model key, by the probe's own rule. Only a model that was
+        already resident may leave no load line."""
         with open(self.server_log, "rb") as f:
             f.seek(offset)
-            loads, seen = loaded_config(f.read().decode("utf-8", errors="replace"))
-        wrong = [f"{f}: key {getattr(self.proofs.model, f)}, loaded {seen[f]}"
-                 for f in ("num_parallel", "num_ctx", "num_batch", "kv_cache_type", "flash_attn")
-                 if f in seen and seen[f] != getattr(self.proofs.model, f)]
-        if loads and wrong:
-            raise LocalOnlyError("PROOF_MISMATCH", "the load differs from the model key: " + "; ".join(wrong))
+            text = f.read().decode("utf-8", errors="replace")
+        if resident and not loaded_config(text)[0]:
+            return
+        if wrong := _mismatch(self.proofs.model, text):
+            raise LocalOnlyError("PROOF_MISMATCH", "the load differs from the model key: " + wrong)
 
-    def _check_render_key(self, plan: FixturePlan) -> None:
+    def _check_render_key(self, plan: FixturePlan, cameras: list[str]) -> None:
         key = self.proofs.render
         if key is None:
             return
-        engine = json.loads((self.root / plan.render_spec).read_text(encoding="utf-8")).get("engine") or {}
+        spec = json.loads((self.root / plan.render_spec).read_text(encoding="utf-8"))
+        own = {c.get("name"): c.get("image") for c in spec.get("cameras") or []}
+        for name in cameras:                    # the engine's rule: a camera's own image, else the spec's
+            image = own.get(name) or spec.get("image") or {}
+            size = f"{image.get('width')}x{image.get('height')}"
+            if size != key.resolution:
+                raise LocalOnlyError("PROOF_MISMATCH", f"camera {name} renders {size}, the render key is of "
+                                                       f"{key.resolution}")
+        engine = spec.get("engine") or {}
         device, preset = engine.get("kind") or "cpu", f"noise{engine.get('noise_threshold')}"
         if device != key.render_device or (device == "gpu_rtx" and preset != key.preset):
             raise LocalOnlyError("PROOF_MISMATCH", f"{plan.render_spec} renders on {device} ({preset}), the render "
@@ -474,7 +491,9 @@ class LocalToolLoop:
         try:
             res = call()
         except LocalOnlyError as exc:
-            if exc.code != "GPU_OOM" and exc.code != "ENGINE_KILL_FAILED" and self._oom_in("", renders):
+            if not exc.oom and self._oom_in("", renders):
+                if exc.code == "ENGINE_KILL_FAILED":        # keeps its code: something may still hold the GPU
+                    raise LocalOnlyError(exc.code, exc.message, oom=True) from exc
                 raise LocalOnlyError("GPU_OOM", f"{kind} ran out of memory ({exc.code})") from exc
             raise
         if (res.get("status") != "OK" or res.get("verdict") != "PASS") and self._oom_in(json.dumps(res), renders):
@@ -530,6 +549,7 @@ class LocalToolLoop:
             self._fence(slot, "loading the model")
             checked_log = self.proofs.model is not None and self.server_log is not None
             offset = self.server_log.stat().st_size if checked_log else 0
+            resident = checked_log and self._loaded(rec) is not None
             try:
                 reply = self._ollama(rec, self.ollama.chat, {
                     "model": self.model, "stream": False, "tools": tools, "options": {"num_ctx": self.num_ctx},
@@ -541,8 +561,10 @@ class LocalToolLoop:
                 if ctx != self.num_ctx:
                     raise LocalOnlyError("CONTEXT_MISMATCH", f"asked num_ctx {self.num_ctx}, /api/ps shows {ctx}")
                 rec["model"].update(digest=loaded.get("digest"), context_length=ctx)
+                if self.proofs.model is not None and loaded.get("digest") != self.proofs.model.digest:
+                    raise LocalOnlyError("PROOF_MISMATCH", f"{self.model} is loaded with another digest than the key's")
                 if checked_log:
-                    self._check_load(offset)
+                    self._check_load(offset, resident)
                 if slot.lost:
                     raise LocalOnlyError("LEASE_LOST", "the GPU lease was lost during the chat")
             except LocalOnlyError as exc:
@@ -686,7 +708,7 @@ class LocalToolLoop:
             raise LocalOnlyError("TOOLS_DIGEST_MISMATCH", f"tools hash to {digest}; engine said {res.get('digest')}, "
                                                           f"pin {self.tools_pin}")
         rec["tools_sha256"] = digest
-        self._check_proofs(rec)
+        self._check_proofs(rec, tools)
         show = self._ollama(rec, self.ollama.show, self.model) or {}
         if show.get("remote_host") or show.get("remote_model"):
             raise LocalOnlyError("CLOUD_MODEL_REFUSED", f"Ollama serves {self.model} from a remote host")
@@ -725,7 +747,7 @@ class LocalToolLoop:
                 turn["overridden"] = self._split(args, _RENDER_KEYS)
                 build, cams = self._render_plan(args, builds)
                 plan = build["plan"]
-                self._check_render_key(plan)
+                self._check_render_key(plan, cams)
                 with self._lease(rec, "vray", self.leases.render_mib, self.proofs.render) as slot:
                     self._fence(slot, "opening V-Ray")
                     lease = slot.lease

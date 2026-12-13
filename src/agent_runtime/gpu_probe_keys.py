@@ -51,9 +51,26 @@ WORKLOAD = {   # what the app asks in a plain message: the model alone, no tools
 }
 
 
-def tools_workload(engine_root: Path | None, engine_python: str | None) -> dict:
+def tools_workload_bytes(system: str, tools: list[dict], prompt: str) -> bytes:
+    """The "ferramentas" workload file, byte for byte: what a key hashes, so whoever asks with tools can compare."""
+    return _bytes({**WORKLOAD, "name": TOOLS_WORKLOAD_NAME, "tools": tools,
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                   "alone": "o modelo com as ferramentas; nenhuma ferramenta é executada e nada mais está na GPU"})
+
+
+def _bytes(workload: dict) -> bytes:
+    return json.dumps(workload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def loop_prompt() -> str:
+    from .local_tool_loop import DEFAULT_FIXTURES
+
+    return f"Construa no SketchUp a fixture {DEFAULT_FIXTURES[0].fixture_path}."
+
+
+def tools_workload(engine_root: Path | None, engine_python: str | None) -> bytes:
     """What the local tool loop asks with tools: its system prompt, a build of its first fixture, the engine's tools."""
-    from .local_tool_loop import DEFAULT_FIXTURES, SYSTEM, TOOLS, EngineCli
+    from .local_tool_loop import SYSTEM, TOOLS, EngineCli
 
     if engine_root is None:
         raise Refused(f"the {TOOLS_WORKLOAD_NAME} workload needs --engine-root: its tools are the engine's")
@@ -61,10 +78,7 @@ def tools_workload(engine_root: Path | None, engine_python: str | None) -> dict:
     tools = answer.get("tools") or []
     if answer.get("status") != "OK" or len(tools) != len(TOOLS):
         raise Refused(f"the engine did not offer {list(TOOLS)}")
-    prompt = f"Construa no SketchUp a fixture {DEFAULT_FIXTURES[0].fixture_path}."
-    return {**WORKLOAD, "name": TOOLS_WORKLOAD_NAME, "tools": tools,
-            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-            "alone": "o modelo com as ferramentas; nenhuma ferramenta é executada e nada mais está na GPU"}
+    return tools_workload_bytes(SYSTEM, tools, loop_prompt())
 
 
 def gpu_and_driver() -> tuple[str, str]:
@@ -126,8 +140,7 @@ def build(ollama, a) -> tuple[dict, bytes]:
     declared = {"flash_attn": None if a.flash_attn is None else a.flash_attn == "on",
                 "kv_cache_type": a.kv_cache_type, "num_parallel": a.num_parallel, "num_batch": a.num_batch}
     settings, source = server_settings(from_log(log, blob, a.num_ctx), declared, shared)
-    workload = WORKLOAD if a.workload == WORKLOAD_NAME else tools_workload(a.engine_root, a.engine_python)
-    raw = json.dumps(workload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = _bytes(WORKLOAD) if a.workload == WORKLOAD_NAME else tools_workload(a.engine_root, a.engine_python)
     gpu, driver = gpu_and_driver()
     version = ollama.version()
     key = ProbeKey(model=a.model, digest=tag["digest"], num_ctx=a.num_ctx, driver=driver, ollama_version=version,

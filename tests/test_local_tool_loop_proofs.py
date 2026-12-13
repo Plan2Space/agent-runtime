@@ -1,6 +1,7 @@
 """The loop admitted by recorded proof: keys come from keys.json, never a declared number; OOM is reported."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 
@@ -21,15 +22,19 @@ from test_local_tool_loop import (
     engine_root,  # noqa: F401 - fixture
     happy_replies,
     loop,
+    tool_defs,
 )
 
 from agent_runtime.gpu import GpuArbiter
 from agent_runtime.gpu.peak import EngineKey, ProbeKey
-from agent_runtime.local_tool_loop import LocalOnlyError, Proofs, load_proofs
+from agent_runtime.gpu_probe_keys import tools_workload_bytes
+from agent_runtime.local_tool_loop import SYSTEM, LocalOnlyError, Proofs, load_proofs
 
 GPU = Source().read(0).uuid
 DRIVER = "610.88"
-MODEL_KEY = ProbeKey(model=MODEL, digest=DIGEST, num_ctx=NUM_CTX, workload_sha256="a" * 64, driver=DRIVER,
+PROMPT = "Construa no SketchUp a fixture tests/fixtures/furnishing/plan_alt_5x3.e3a.furnishing.json."
+WORKLOAD_SHA = hashlib.sha256(tools_workload_bytes(SYSTEM, tool_defs(), PROMPT)).hexdigest()
+MODEL_KEY = ProbeKey(model=MODEL, digest=DIGEST, num_ctx=NUM_CTX, workload_sha256=WORKLOAD_SHA, driver=DRIVER,
                      ollama_version="0.40.22", flash_attn=True, kv_cache_type="f16", num_parallel=1, num_batch=1024)
 BUILD_KEY = EngineKey(kind="build", sketchup_version="26.0.429", vray_version="", scene_class="single-room",
                       resolution="", render_device="", preset="", gpu_uuid=GPU, driver=DRIVER)
@@ -76,6 +81,7 @@ def proven(tmp_path):
 def gpu_spec(engine_root):  # noqa: F811
     spec = json.loads((engine_root / SPEC).read_text(encoding="utf-8"))
     spec["engine"] = {"kind": "gpu_rtx", "noise_threshold": 0.1}
+    spec["image"] = {"width": 640, "height": 400}
     (engine_root / SPEC).write_text(json.dumps(spec), encoding="utf-8")
     return engine_root
 
@@ -97,14 +103,15 @@ def test_without_a_proof_key_the_real_arbiter_refuses(proven, gpu_spec, tmp_path
     assert rec["error"]["code"] == "GPU_REFUSED" and "not proven" in rec["error"]["message"]
 
 
-@pytest.mark.parametrize("change", ["digest", "version", "driver", "num_ctx", "model"])
+@pytest.mark.parametrize("change", ["digest", "version", "driver", "num_ctx", "model", "workload_sha256"])
 def test_a_model_key_of_another_setup_stops_before_any_lease(proven, gpu_spec, tmp_path, change):
     ollama = Ollama([])
     if change == "digest":
         ollama.digest_said = "f" * 64
     if change == "version":
         ollama.version_said = "0.41.0"
-    fields = {"driver": {"driver": "999.0"}, "num_ctx": {"num_ctx": NUM_CTX * 2}, "model": {"model": "other:8b"}}
+    fields = {"driver": {"driver": "999.0"}, "num_ctx": {"num_ctx": NUM_CTX * 2}, "model": {"model": "other:8b"},
+              "workload_sha256": {"workload_sha256": "a" * 64}}                       # e.g. the "conversa" key
     key = ProbeKey(**{**MODEL_KEY.__dict__, **fields.get(change, {})})
     rec, _ = run(proven, gpu_spec, tmp_path, ollama, proofs=Proofs(model=key))
     assert rec["error"]["code"] == "PROOF_MISMATCH" and rec["leases"] == []
@@ -121,21 +128,157 @@ def test_a_gpu_render_key_never_covers_a_cpu_render(proven, engine_root, tmp_pat
     assert rec["error"]["code"] == "PROOF_MISMATCH" and not [n for n, _ in engine.calls if n == "render"]
 
 
-def test_a_load_with_other_server_settings_than_the_key_stops_the_session(proven, gpu_spec, tmp_path):
-    log = tmp_path / "server.log"
-    log.write_text("old\n", encoding="utf-8")
+def load_block(batch=1024, flash=True):
+    return ('msg="starting llama-server"\nload_tensors: offloaded 33/33 layers to GPU\nn_seq_max     = 1\n'
+            f"llama_context: n_ctx         = {NUM_CTX}\nllama_context: n_batch       = {batch}\nK (f16)\n"
+            + ("Flash Attention enabled\n" if flash else ""))
 
-    class Loads(Ollama):
+
+def with_log(tmp_path, proven, gpu_spec, written, loaded_before=False):  # noqa: F811
+    log = tmp_path / "server.log"
+    log.write_text(load_block(batch=99), encoding="utf-8")                # an older load is not this one
+
+    class Logs(Ollama):
         def chat(self, payload):
             with log.open("a", encoding="utf-8") as f:
-                f.write('msg="starting llama-server"\nn_seq_max     = 1\nllama_context: n_ctx         = %d\n'
-                        "llama_context: n_batch       = 512\nK (f16)\nFlash Attention enabled\n" % NUM_CTX)
+                f.write(written)
             return super().chat(payload)
 
-    rec, engine = run(proven, gpu_spec, tmp_path, Loads([call("build_room", fixture_path=FIXTURE)]),
-                      prompts=[BUILD], server_log=log)
-    assert rec["error"]["code"] == "PROOF_MISMATCH" and "num_batch" in rec["error"]["message"]
+    ollama = Logs([call("build_room", fixture_path=FIXTURE)])
+    if loaded_before:
+        ollama.loaded.add(MODEL)
+    return run(proven, gpu_spec, tmp_path, ollama, prompts=[BUILD], server_log=log)
+
+
+@pytest.mark.parametrize("written, word", [(load_block(batch=512), "num_batch"), (load_block(flash=False), "flash_attn"),
+                                           ("another instance\n", "0 loads")])
+def test_a_load_that_is_not_shown_as_the_keys_stops_the_session(proven, gpu_spec, tmp_path, written, word):
+    rec, engine = with_log(tmp_path, proven, gpu_spec, written)
+    assert rec["error"]["code"] == "PROOF_MISMATCH" and word in rec["error"]["message"], rec["error"]
     assert not [n for n, _ in engine.calls if n == "build"]
+
+
+@pytest.mark.parametrize("written, before", [(load_block(), False), ("", True)])
+def test_the_keys_load_or_an_already_resident_model_passes(proven, gpu_spec, tmp_path, written, before):
+    rec, _ = with_log(tmp_path, proven, gpu_spec, written, loaded_before=before)
+    assert rec["status"] == "COMPLETED", rec["error"]
+
+
+def test_a_missing_server_log_stops_before_any_lease(proven, gpu_spec, tmp_path):
+    rec, _ = run(proven, gpu_spec, tmp_path, Ollama([]), server_log=tmp_path / "absent.log")
+    assert rec["error"]["code"] == "PROOF_MISMATCH" and rec["leases"] == []
+
+
+def test_a_model_loaded_with_another_digest_than_the_key_stops_the_session(proven, gpu_spec, tmp_path):
+    class Swapped(Ollama):
+        def ps(self):
+            return {"models": [{**m, "digest": "e" * 64} for m in super().ps()["models"]]}
+
+    rec, engine = run(proven, gpu_spec, tmp_path, Swapped([call("build_room", fixture_path=FIXTURE)]), prompts=[BUILD])
+    assert rec["error"]["code"] == "PROOF_MISMATCH" and not [n for n, _ in engine.calls if n == "build"]
+
+
+@pytest.mark.parametrize("where", ["spec", "camera"])
+def test_a_render_bigger_than_the_keys_resolution_never_gets_a_lease(proven, gpu_spec, tmp_path, where):
+    spec = json.loads((gpu_spec / SPEC).read_text(encoding="utf-8"))
+    target = spec if where == "spec" else spec["cameras"][1]                # a camera's own image wins in the engine
+    target["image"] = {"width": 3840, "height": 2160}
+    (gpu_spec / SPEC).write_text(json.dumps(spec), encoding="utf-8")
+    rec, engine = run(proven, gpu_spec, tmp_path, SkpOllama(happy_replies()))
+    assert rec["error"]["code"] == "PROOF_MISMATCH" and "3840x2160" in rec["error"]["message"]
+    assert "vray" not in [lease["workload"] for lease in rec["leases"]]
+
+
+def test_a_render_with_another_noise_than_the_keys_preset_is_refused(proven, gpu_spec, tmp_path):
+    key = EngineKey(**{**RENDER_KEY.__dict__, "preset": "noise0.02"})
+    rec, engine = run(proven, gpu_spec, tmp_path, SkpOllama(happy_replies()),
+                      proofs=Proofs(model=MODEL_KEY, build=BUILD_KEY, render=key))
+    assert rec["error"]["code"] == "PROOF_MISMATCH" and not [n for n, _ in engine.calls if n == "render"]
+
+
+def test_a_render_made_with_another_vray_than_the_key_stops_the_session(proven, gpu_spec, tmp_path):
+    class Newer(FakeEngine):
+        def render(self, **kw):
+            res = super().render(**kw)
+            run_dir = self.root / "runs" / kw["run_id"]
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "render_manifest.json").write_text(json.dumps(
+                {"export": {"sketchup_version": "26.0.429", "vray_version": 80000}}), encoding="utf-8")
+            return {**res, "verdict": "PASS"}
+
+    rec, _ = run(proven, gpu_spec, tmp_path, SkpOllama(happy_replies()), Newer(gpu_spec))
+    assert rec["error"]["code"] == "PROOF_MISMATCH" and "80000" in rec["error"]["message"], rec["error"]
+
+
+def test_an_out_of_memory_told_only_in_the_engines_answer_is_reported(proven, gpu_spec, tmp_path):
+    class Says(FakeEngine):
+        def build(self, fixture, out_dir, run_id):
+            return {"status": "ERROR", "verdict": "FAIL", "error": {"message": "CUDA_ERROR_OUT_OF_MEMORY"}}
+
+    rec, _ = run(proven, gpu_spec, tmp_path, Ollama([call("build_room", fixture_path=FIXTURE)]), Says(gpu_spec),
+                 prompts=[BUILD])
+    assert rec["error"]["code"] == "GPU_OOM" and rec["oom"][0]["workload"] == "sketchup"
+
+
+def test_an_out_of_memory_with_an_unconfirmed_kill_is_reported_and_keeps_its_code(proven, gpu_spec, tmp_path):
+    class Stuck(FakeEngine):
+        def render(self, **kw):
+            log = self.root / "runs" / kw["run_id"] / "renders" / "a.vray.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("vkAllocateMemory: ErrorOutOfDeviceMemory\n", encoding="utf-8")
+            raise LocalOnlyError("ENGINE_KILL_FAILED", "stuck")
+
+    rec, _ = run(proven, gpu_spec, tmp_path, SkpOllama(happy_replies()), Stuck(gpu_spec))
+    assert rec["error"]["code"] == "ENGINE_KILL_FAILED" and rec["oom"][0]["workload"] == "vray"
+
+
+def test_a_run_that_passes_clears_the_history_and_reports_nothing(proven, gpu_spec, tmp_path, monkeypatch):
+    class Noisy(FakeEngine):
+        def render(self, **kw):
+            log = self.root / "runs" / kw["run_id"] / "renders" / "a.vray.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("warning: out of memory for the preview, retrying\n", encoding="utf-8")
+            return super().render(**kw)
+
+    cleared = []
+    monkeypatch.setattr(proven, "clear_oom", cleared.append)
+    rec, _ = run(proven, gpu_spec, tmp_path, SkpOllama(happy_replies()), Noisy(gpu_spec))
+    assert rec["status"] == "COMPLETED" and rec["oom"] == [], rec["error"]
+    assert cleared == ["ollama", "sketchup", "ollama", "vray"]
+
+
+@pytest.mark.parametrize("sign", ["CUDA_ERROR_OUT_OF_MEMORY", "cudaErrorMemoryAllocation", "ErrorOutOfDeviceMemory",
+                                  "cudaMalloc failed: out of memory"])
+def test_every_way_of_saying_out_of_memory_is_read(sign):
+    from agent_runtime.gpu_engine_probe import OUT_OF_MEMORY as engine_sign
+    from agent_runtime.gpu_probe import OUT_OF_MEMORY as model_sign
+
+    assert engine_sign.search(sign) and model_sign.search(sign)
+
+
+def test_an_out_of_memory_far_into_ollamas_error_body_is_not_cut_away(monkeypatch):
+    import http.client
+
+    from agent_runtime.local_tool_loop import MODEL_OOM, OllamaHttp
+
+    class Conn:
+        def __init__(self, *a, **kw):
+            pass
+
+        def request(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+
+        def getresponse(self):
+            body = ('{"error":"' + "x" * 900 + ' cudaMalloc failed: out of memory"}').encode()
+            return type("R", (), {"status": 500, "read": lambda self: body})()
+
+    monkeypatch.setattr(http.client, "HTTPConnection", Conn)
+    with pytest.raises(LocalOnlyError) as said:
+        OllamaHttp("http://127.0.0.1:11434").chat({})
+    assert MODEL_OOM.search(said.value.message), said.value.message
 
 
 def test_an_ollama_out_of_memory_is_reported_and_the_workload_cools_off(proven, gpu_spec, tmp_path):

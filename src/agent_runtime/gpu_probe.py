@@ -37,8 +37,8 @@ TOOLS_WORKLOAD_NAME = "ferramentas"
 TICK_S = 0.5
 SETTLE_S = 60.0                 # how long the unload may take to give the memory back before the post baseline
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
-OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate|unable to allocate|cudamalloc|allocation[^\n]{0,40}failed",
-                           re.IGNORECASE)
+OUT_OF_MEMORY = re.compile(r"out[ _]?of[ _]?(device[ _]?)?memory|cudaErrorMemoryAllocation|failed to allocate|"
+                           r"unable to allocate|cudamalloc|allocation[^\n]{0,40}failed", re.IGNORECASE)
 
 
 class Refused(Exception):

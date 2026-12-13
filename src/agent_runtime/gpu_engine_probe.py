@@ -42,8 +42,8 @@ BUSY_UTIL_PCT = 50.0
 MIN_BUSY_SHARE = 0.5            # of the time vray.exe runs (and of the frame time); a CPU render leaves the GPU idle
 FRESH_S = 2.0                   # how long a per-process sample speaks for the process
 MIN_SEEN_SHARE = 0.8            # of the frame time V-Ray reports: vray.exe has to have been watched that long
-OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate|unable to allocate|cudamalloc|not enough memory",
-                           re.IGNORECASE)
+OUT_OF_MEMORY = re.compile(r"out[ _]?of[ _]?(device[ _]?)?memory|cudaErrorMemoryAllocation|failed to allocate|"
+                           r"unable to allocate|cudamalloc|not enough memory", re.IGNORECASE)
 
 
 class Refused(Exception):
