@@ -42,8 +42,8 @@ BUSY_UTIL_PCT = 50.0
 MIN_BUSY_SHARE = 0.5            # of the time vray.exe runs (and of the frame time); a CPU render leaves the GPU idle
 FRESH_S = 2.0                   # how long a per-process sample speaks for the process
 MIN_SEEN_SHARE = 0.8            # of the frame time V-Ray reports: vray.exe has to have been watched that long
-OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate|unable to allocate|cudamalloc|not enough memory",
-                           re.IGNORECASE)
+OUT_OF_MEMORY = re.compile(r"out[ _]?of[ _]?(device[ _]?)?memory|cudaErrorMemoryAllocation|failed to allocate|"
+                           r"unable to allocate|cudamalloc|not enough memory", re.IGNORECASE)
 
 
 class Refused(Exception):
@@ -281,11 +281,11 @@ def _judge_run(key: EngineKey, job: dict, run_dir: Path, tap: _Tap) -> tuple[Ver
         return Verdict.FAILED, f"the engine run ended {m.get('status')} / {m.get('verdict')}"
     info = m["sketchup"] if key.kind == "build" else m["export"]
     sketchup = info["version" if key.kind == "build" else "sketchup_version"]
-    if sketchup != key.sketchup_version:
+    if str(sketchup) != str(key.sketchup_version):
         return Verdict.INVALID, f"SketchUp is {sketchup}, the key says {key.sketchup_version}"
     if key.kind == "build":
         return None
-    if info["vray_version"] != key.vray_version:
+    if str(info["vray_version"]) != str(key.vray_version):   # the engine writes a number (72001)
         return Verdict.INVALID, f"V-Ray is {info['vray_version']}, the key says {key.vray_version}"
     outputs = m["outputs"]
     if sorted(o["key"] for o in outputs) != sorted(job["only"]):

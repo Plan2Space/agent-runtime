@@ -1,4 +1,5 @@
-"""Runs ONE GPU-R17 peak probe of the "conversa" workload: the model alone, one /api/chat call, under a probe lease.
+"""Runs ONE GPU-R17 peak probe of a model workload: the model alone, one /api/chat call, under a probe lease. The
+workloads are "conversa" (no tools) and "ferramentas" (the engine's tool definitions; no tool is executed).
 
 The driver only executes and measures. The key (and its named approval) comes from outside: without an approval the
 arbiter refuses and nothing is loaded. Before the lease it refuses a key that cannot match this machine (workload hash,
@@ -32,11 +33,12 @@ from .gpu.peak import BASE_SAMPLES, MAX_PROBE_S, MIN_LOAD_SAMPLES, RECOVERY_TOLE
 from .gpu.telemetry import NS_PER_S
 
 OWNER, WORKLOAD_NAME = "gpu-probe", "conversa"
+TOOLS_WORKLOAD_NAME = "ferramentas"
 TICK_S = 0.5
 SETTLE_S = 60.0                 # how long the unload may take to give the memory back before the post baseline
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
-OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate|unable to allocate|cudamalloc|allocation[^\n]{0,40}failed",
-                           re.IGNORECASE)
+OUT_OF_MEMORY = re.compile(r"out[ _]?of[ _]?(device[ _]?)?memory|cudaErrorMemoryAllocation|failed to allocate|"
+                           r"unable to allocate|cudamalloc|allocation[^\n]{0,40}failed", re.IGNORECASE)
 
 
 class Refused(Exception):
@@ -135,9 +137,11 @@ def _mismatch(key: ProbeKey, text: str) -> str:
 
 def _checks(ollama, key: ProbeKey, workload: dict, workload_bytes: bytes, server_log: Path,
                driver_version: Callable[[], str]) -> None:
-    if workload.get("name") != WORKLOAD_NAME or workload.get("api") != "/api/chat" or workload.get("tools") \
-            or workload.get("images"):
-        raise Refused(f"this driver only runs the {WORKLOAD_NAME!r} workload (/api/chat, no tools, no images)")
+    name = workload.get("name")
+    if name not in (WORKLOAD_NAME, TOOLS_WORKLOAD_NAME) or workload.get("api") != "/api/chat" or workload.get("images") \
+            or bool(workload.get("tools")) != (name == TOOLS_WORKLOAD_NAME):
+        raise Refused(f"this driver only runs {WORKLOAD_NAME!r} (/api/chat, no tools, no images) and "
+                      f"{TOOLS_WORKLOAD_NAME!r} (/api/chat with tools, no images)")
     if hashlib.sha256(workload_bytes).hexdigest() != key.workload_sha256:
         raise Refused("the workload file is not the one of the key (sha256 differs)")
     if not Path(server_log).is_file():
@@ -168,7 +172,7 @@ def run_probe(arbiter, source, ollama, key: ProbeKey, *, workload: dict, workloa
     out = {"status": "REFUSED", "key_id": key.id(), "model": key.model, "num_ctx": key.num_ctx}
     try:
         _preflight(ollama, key, workload, workload_bytes, server_log, driver_version)
-        with gpu_slot(arbiter, OWNER, f"peak-probe:{WORKLOAD_NAME}", ceiling_mib, peak_probe=key,
+        with gpu_slot(arbiter, OWNER, f"peak-probe:{workload['name']}", ceiling_mib, peak_probe=key,
                       heartbeat_s=arbiter.lease_seconds / 3) as slot:
             if ollama.ps():                         # something may have loaded while the lease was being granted
                 raise Refused("a model was loaded while the lease was being granted: nothing was measured")
@@ -202,6 +206,8 @@ def _measure(slot, source, ollama, key, workload, ceiling_mib, max_s, clock_ns, 
         return meter.finish()
     payload = {"model": key.model, "messages": workload["messages"], "stream": False, "keep_alive": "5m",
                "options": {**workload.get("options", {}), "num_ctx": key.num_ctx}}
+    if workload.get("tools"):
+        payload["tools"] = workload["tools"]
     if "think" in workload:
         payload["think"] = workload["think"]
     result: dict = {}
@@ -292,7 +298,7 @@ def _quietly(fn, *args) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Run ONE GPU-R17 peak probe of the 'conversa' workload.")
+    ap = argparse.ArgumentParser(description="Run ONE GPU-R17 peak probe of a model workload.")
     ap.add_argument("--keys", required=True, type=Path, help="keys.json with the keys and their workload files")
     ap.add_argument("--key-id", required=True)
     ap.add_argument("--ceiling-mib", required=True, type=float)
