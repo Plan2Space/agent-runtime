@@ -788,3 +788,69 @@ def test_a_refusal_at_construction_is_json_and_exit_2_never_a_traceback(tmp_path
     rc = ltl.main(_cli(tmp_path, **over))
     out = json.loads(capsys.readouterr().out)
     assert rc == 2 and out["status"] == "FAILED" and out["error"]["code"] == code and out["error"]["message"]
+
+
+# ------------------------------------------------------------------------------------------------------- ELC-02
+class ReportingEngine(FakeEngine):
+    """A build and a render that write their reports as the real engine does (55 checks there, 3 here): the build
+    manifest lists the report with its sha256; the render returns only ``run_dir`` and its manifest lists nothing."""
+
+    def build(self, fixture, out_dir, run_id):
+        res = super().build(fixture, out_dir, run_id)
+        report = Path(res["run_dir"]) / "validation_report.json"
+        report.write_text(json.dumps(
+            {"verdict": self.build_verdict, "checks": [{"pass": True}, {"pass": True}, {"pass": False}]}),
+            encoding="utf-8")
+        manifest = Path(res["manifest_path"])
+        body = json.loads(manifest.read_text(encoding="utf-8"))
+        body["artifacts"].append({"role": "validation_report", "path": report.name,
+                                  "sha256": hashlib.sha256(report.read_bytes()).hexdigest(), "bytes": 1})
+        manifest.write_text(json.dumps(body), encoding="utf-8")
+        return res
+
+    def render(self, **kw):
+        res = super().render(**kw)
+        run_dir = Path(res["run_dir"])
+        run_dir.mkdir(parents=True)
+        (run_dir / "render_report.json").write_text(json.dumps(
+            {"run_id": kw["run_id"], "verdict": "PASS", "checks": [{"pass": True}] * 11}), encoding="utf-8")
+        (run_dir / "render_manifest.json").write_text(json.dumps(
+            {"run_id": kw["run_id"], "verdict": "PASS", "outputs": []}), encoding="utf-8")
+        return res
+
+
+@pytest.mark.parametrize("verdict, status", [("PASS", "COMPLETED"), ("FAIL", "FAILED")])
+def test_each_turn_records_the_n_of_m_the_loop_counted(arb, engine_root, tmp_path, verdict, status):      # ELC-02
+    engine = ReportingEngine(engine_root, build_verdict=verdict)
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]), engine=engine)
+    rec = lp.run_session("s1", [BUILD])
+    assert rec["status"] == status                          # a failed build still says how many checks failed
+    assert rec["turns"][0]["verification"] == [
+        {"report": "validation_report.json", "verdict": verdict, "n": 2, "m": 3, "warnings": 0}]
+
+
+def test_a_manifest_outside_the_engine_runs_is_not_read(arb, engine_root, tmp_path):                       # ELC-02
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    report = outside / "validation_report.json"
+    report.write_text(json.dumps({"verdict": "PASS", "checks": [{"pass": True}]}), encoding="utf-8")
+    (outside / "run_manifest.json").write_text(json.dumps({"artifacts": [
+        {"role": "validation_report", "sha256": hashlib.sha256(report.read_bytes()).hexdigest()}]}), encoding="utf-8")
+
+    class Elsewhere(FakeEngine):
+        def build(self, fixture, out_dir, run_id):
+            return {**super().build(fixture, out_dir, run_id), "run_dir": str(outside),
+                    "manifest_path": str(outside / "run_manifest.json")}
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]),
+                 engine=Elsewhere(engine_root))
+    turn = lp.run_session("s1", [BUILD])["turns"][0]
+    assert turn["verification"] == [{"report": "validation_report.json", "verdict": None, "n": None, "m": None,
+                                     "warnings": None}]
+
+
+def test_a_render_turn_is_counted_from_its_run_folder(arb, engine_root, tmp_path):                        # ELC-02
+    lp, _ = loop(arb, engine_root, tmp_path, SkpAware(happy_replies()), engine=ReportingEngine(engine_root))
+    rec = lp.run_session("s1", [BUILD, RENDER])
+    assert rec["status"] == "COMPLETED", rec["error"]
+    assert rec["turns"][1]["verification"] == [
+        {"report": "render_report.json", "verdict": "PASS", "n": 11, "m": 11, "warnings": 0}]

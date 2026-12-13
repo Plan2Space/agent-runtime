@@ -46,6 +46,7 @@ from .agents.tools import _SECRET_ENV, Bounded, run_bounded, scrubbed_env
 from .durable_file import write_durable
 from .gpu import GpuArbiter, GpuRefused, SlotHandle, gpu_slot
 from .gpu_job import lease_span_id
+from .run_counts import MANIFEST, verification
 
 SCHEMA = "p2s.local_tool_loop.v1"
 TOOLS = ("build_room", "render_room")
@@ -460,6 +461,15 @@ class LocalToolLoop:
         return build, [str(c) for c in cams]
 
     # -------------------------------------------------------------------------------------------- engine
+    def _verification(self, res: dict, kind: str) -> list[dict]:
+        """The "N of M" per report (§2.2), counted here and only from this run's folder inside the engine's ``runs/``.
+        ``build_room`` returns ``manifest_path``; ``render_room`` returns only ``run_dir``."""
+        run_dir = res.get("run_dir")
+        path = None
+        if isinstance(run_dir, str) and _inside(Path(run_dir), self.root / "runs"):
+            path = Path(run_dir) / MANIFEST[kind]
+        return verification(path, kind)
+
     def _check_result(self, kind: str, res: dict) -> None:
         if res.get("status") != "OK" or res.get("verdict") != "PASS":
             err = res.get("error") or {}
@@ -545,6 +555,7 @@ class LocalToolLoop:
                     self._fence(slot, "opening SketchUp")
                     res = self.engine.build(plan.fixture_path, out_dir, run_id)
                 turn["engine"] = res
+                turn["verification"] = self._verification(res, "build")
                 self._check_result("build", res)
                 skp = self._skp_of(res)
                 last = {"plan": plan, "run_id": res.get("run_id", run_id), "skp_rel": self._rel(skp)}
@@ -563,6 +574,7 @@ class LocalToolLoop:
                         requested_by={"provider": "ollama", "model_id": self.model,
                                       "model_digest": rec["model"]["digest"]})
                 turn["engine"] = res
+                turn["verification"] = self._verification(res, "render")
                 self._check_result("render", res)
             if rec["leases"][-1]["lost"]:
                 raise LocalOnlyError("LEASE_LOST", f"the GPU lease was lost during turn {n}")
