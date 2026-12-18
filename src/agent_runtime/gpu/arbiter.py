@@ -66,6 +66,7 @@ PEAK_MARGIN = 0.10           # a lease admitted by proof asks the proven peak pl
 PEAK_MARGIN_MIN_MIB = 512.0  # and at least this much (P2S-GPU-RESOURCE-SAFETY-001 §2.1)
 BOOT_TOLERANCE_S = 30.0      # the boot time is derived from the wall clock, which jitters
 MAX_PID = 2**32 - 1
+SAMPLE_ATTEMPTS = 3
 WAITER_TTL_S = 3600.0
 
 
@@ -335,6 +336,26 @@ class GpuArbiter:
         finally:
             con.close()
 
+    @contextmanager
+    def _sampled_tx(self):
+        """``(db, sample)``: a reading and the transaction that judges it. The reading is taken outside the transaction,
+        so another reader may take a newer one and commit first; this one is then read again, or the policy would call a
+        working source "out of order" and refuse. Bounded: a source stuck on old readings reaches the policy and is refused."""
+        for attempt in range(SAMPLE_ATTEMPTS):
+            sample = self._read()
+            with self._mutex, self._tx() as db:
+                if attempt + 1 < SAMPLE_ATTEMPTS and self._overtaken(db, sample):
+                    continue
+                yield db, sample
+                return
+
+    def _overtaken(self, db, sample: GpuSample) -> bool:
+        try:
+            taken = json.loads(self._get(db, "thermal") or "{}").get("last_taken_ns")
+        except (ValueError, AttributeError):
+            return False        # unreadable state is judged by _load_policy, which fails closed
+        return isinstance(taken, int) and sample.taken_ns < taken
+
     def _emit(self, events: list[tuple[str, dict]]) -> None:
         for name, data in events:
             try:
@@ -515,9 +536,8 @@ class GpuArbiter:
         if not _finite(vram_mib) or vram_mib <= 0:
             raise ValueError("vram_mib must be a finite positive number")
         events: list[tuple[str, dict]] = []
-        sample = self._read()
         started = self._start_time(pid)
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             result = self._decide(db, owner, workload, float(vram_mib), pid, started, peak_proven, isolated_benchmark, sample, now,
@@ -698,8 +718,7 @@ class GpuArbiter:
         """Give the lease back. The GPU goes on HOLD in every case: it is free again only when samples taken after this
         moment show the VRAM back and steady for ``hold_settle_s``. ``vram_recovered`` reports what this instant showed."""
         events: list[tuple[str, dict]] = []
-        sample = self._read()
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             row = db.execute("SELECT * FROM gpu_lease WHERE gpu_uuid=?", (lease.gpu_uuid,)).fetchone()
@@ -856,8 +875,7 @@ class GpuArbiter:
     def advise(self, lease: Lease) -> Advice:
         """What the holder should do now. The holder acts at a safe point; the arbiter never forces it."""
         events: list[tuple[str, dict]] = []
-        sample = self._read()
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             if self._current(db, lease, now) is None:
@@ -876,8 +894,7 @@ class GpuArbiter:
         latches, count the VRAM recovery of a hold, and stamp the watchdog. Without these beats the cool-down can
         never be 'continuous' and a request finds the monitor stale and refuses (GPU-R03)."""
         events: list[tuple[str, dict]] = []
-        sample = self._read()
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             decision = self._thermal(db, sample, now)
@@ -930,8 +947,7 @@ class GpuArbiter:
         if any(s and 0 <= now - int(s) < unless_beaten_within_s * NS_PER_S for s in stamps):
             return True
         events: list[tuple[str, dict]] = []
-        sample = self._read()
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             self._thermal(db, sample, now)
@@ -945,8 +961,7 @@ class GpuArbiter:
         profile margin. Zero, never a guess, when the monitor is not beating, telemetry is unusable, the profile is
         GAMING, a lease or a hold is in place, or the load from someone else is high or unknown."""
         events: list[tuple[str, dict]] = []
-        sample = self._read()
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             profile = self._profile(db)
@@ -1020,8 +1035,7 @@ class GpuArbiter:
     def status(self) -> dict:
         """Everything the UI shows, read from here so the UI keeps no policy of its own (GPU-R12)."""
         events: list[tuple[str, dict]] = []
-        sample = self._read()
-        with self._mutex, self._tx() as db:
+        with self._sampled_tx() as (db, sample):
             now = self._clock()
             self._enter(db, now, events)
             decision = self._thermal(db, sample, now)
