@@ -350,6 +350,8 @@ class GpuArbiter:
                 return
 
     def _overtaken(self, db, sample: GpuSample) -> bool:
+        if sample.quality is Quality.INVALID:
+            return False        # a failed reading is evidence too: the policy breaks the cool-down and refuses
         try:
             taken = json.loads(self._get(db, "thermal") or "{}").get("last_taken_ns")
         except (ValueError, AttributeError):

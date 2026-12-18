@@ -6,6 +6,7 @@ import pytest
 
 from agent_runtime.gpu.arbiter import GpuArbiter
 from agent_runtime.gpu.fake import FAKE_UUID, make_sample
+from agent_runtime.gpu.telemetry import invalid_sample
 
 pytestmark = pytest.mark.usefixtures("declared_peaks_count")
 
@@ -52,3 +53,16 @@ def test_a_source_that_keeps_returning_an_old_reading_is_still_refused(made):
     other.tick()
     admission = a.request("me", "llama", 4000.0, 1234, peak_proven=True)
     assert not admission.granted and "out-of-order" in admission.detail
+
+
+def test_a_failed_reading_is_evaluated_even_when_overtaken(made):
+    a, source, other = made
+
+    def fails_after_being_overtaken(now_ns):
+        other.tick()
+        del source.read                                     # only this reading fails
+        return invalid_sample(now_ns - 500_000_000, "fake", "gone")
+
+    source.read = fails_after_being_overtaken
+    admission = a.request("me", "llama", 4000.0, 1234, peak_proven=True)
+    assert not admission.granted and "invalid sample" in admission.detail
