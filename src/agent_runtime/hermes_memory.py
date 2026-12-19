@@ -1,4 +1,6 @@
-"""hermes_memory.py — fonte read-only sobre a memoria curada do Hermes (`<HERMES_HOME>/memories/MEMORY.md`).
+"""hermes_memory.py — fonte read-only sobre a memoria curada do Hermes (`<raiz>/<projeto>/memories/MEMORY.md`).
+
+UM HERMES_HOME por projeto: o agente do Hermes le o MEMORY.md inteiro do seu home, sem olhar cabecalho.
 
 Le o arquivo, nao importa nem executa o Hermes. Formato do Hermes (conferido em HEAD 048096d): entradas UTF-8 separadas
 por "\\n§\\n", sem metadados. A proveniencia vem de um cabecalho NOSSO na primeira linha de cada entrada:
@@ -15,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import unicodedata
 from pathlib import Path
 
 from .knowledge_recall import KnowledgeItem
@@ -24,6 +27,31 @@ MAX_FILE_BYTES = 1_000_000
 _HEADER = re.compile(r"\[p2s id=([A-Za-z0-9._:-]{1,64}) project=([A-Za-z0-9._:-]{1,64}) author=([A-Za-z0-9._:-]{1,100})"
                      r" locality=(local|cloud)(?: supersedes=([A-Za-z0-9._:-]{1,64}))? mac=([0-9a-f]{64})\]")
 _WORD = re.compile(r"\w{3,}")
+
+
+_PROJECT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
+
+
+def project_home(root: Path, project_id: str) -> Path:
+    """`project_id` vira nome de pasta: sem separador, sem `:` e sem comecar por ponto."""
+    if not _PROJECT.fullmatch(project_id) or project_id.endswith("."):
+        raise ValueError("projeto invalido")
+    return Path(root) / project_id
+
+
+def _forms(text: str) -> set[str]:
+    """Palavras sem acento, com o singular provavel ("banheiros" acha "banheiro"; "portoes" acha "portao")."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+    forms: set[str] = set()
+    for word in _WORD.findall(plain):
+        forms.add(word)
+        if word.endswith(("oes", "aes")):
+            forms.add(word[:-3] + "ao")
+        if word.endswith("s"):
+            forms.add(word[:-1])
+        if word.endswith("es"):
+            forms.add(word[:-2])
+    return forms
 
 
 def _mac(key: bytes, fields: str, body: str) -> str:
@@ -53,16 +81,16 @@ def parse_entry(key: bytes, entry: str) -> tuple | None:
 
 
 class HermesMemorySource:
-    def __init__(self, home: Path, key: bytes):
+    def __init__(self, root: Path, key: bytes):
         if len(key) < 16:
             raise ValueError("chave curta")
         self._key = key
-        self._home = Path(home)                       # sempre explicito: nunca o home padrao da pessoa
+        self._root = Path(root)                       # sempre explicito: nunca o home padrao da pessoa
 
     def search(self, query: str, project_id: str) -> list[KnowledgeItem]:
-        if not self._home.is_dir():
-            raise FileNotFoundError("HERMES_HOME configurado nao existe")
-        path = self._home / "memories" / "MEMORY.md"
+        if not self._root.is_dir():
+            raise FileNotFoundError("raiz configurada do Hermes nao existe")
+        path = project_home(self._root, project_id) / "memories" / "MEMORY.md"
         if not path.exists():
             return []
         if path.stat().st_size > MAX_FILE_BYTES:
@@ -71,10 +99,10 @@ class HermesMemorySource:
         parsed = [fields for fields in (parse_entry(self._key, entry) for entry in entries) if fields]
         # So o mesmo projeto invalida: outro projeto nao apaga decisao deste.
         superseded = {(project, old): new for new, project, _, _, old, _ in parsed if old}
-        wanted = {w.lower() for w in _WORD.findall(query)}
+        wanted = _forms(query)
         found = []
         for record_id, project, author, locality, _, body in parsed:
-            if project != project_id or not wanted & {w.lower() for w in _WORD.findall(body)}:
+            if project != project_id or not wanted & _forms(body):
                 continue
             found.append(KnowledgeItem(record_id=record_id, source="hermes:memory", author=author, text=body,
                                        sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(), project_id=project,
