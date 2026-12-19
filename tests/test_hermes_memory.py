@@ -78,6 +78,11 @@ def test_plural_and_accent_still_find_the_entry(tmp_path):
 def test_each_project_has_its_own_home_and_a_bad_id_is_refused(tmp_path):
     home(tmp_path, entry("a", "portão", project="p2"), project="p2")
     assert ids(tmp_path, project="p1") == [] and ids(tmp_path, project="p2") == [("a", None)]
-    for bad in ("..", "a/b", "c:x", ".p", "p."):
+    for bad in ("..", "a/b", "c:x", ".p", "p.", "nul", "com1.x", "Planta"):
         with pytest.raises(ValueError):
             HermesMemorySource(tmp_path, KEY).search("portão", bad)
+
+
+def test_empty_words_do_not_make_an_entry_relevant(tmp_path):
+    home(tmp_path, entry("a", "a regra que vale para todos com calma"))
+    assert ids(tmp_path, "que horas para com isso") == []
