@@ -212,6 +212,26 @@ def test_peek_file_reports_a_table_that_lost_a_column_as_unavailable(tmp_path):
     assert snap["available"] is False and set(snap) == {"available", "reason"} and "expires_ns" in snap["reason"]
 
 
+def test_peek_file_reports_a_schema_that_is_not_utf8_as_unavailable(tmp_path):
+    """One damaged byte in the stored CREATE TABLE text: sqlite3 fails to decode the column names with a UnicodeDecodeError."""
+    _, clock, db, _ = _everything_at_once(tmp_path)
+    raw = db.read_bytes()
+    assert raw.count(b"used_at_grant_mib") == 1
+    db.write_bytes(raw.replace(b"used_at_grant_mib", b"\xffsed_at_grant_mib"))
+    snap = peek_file(db, clock)
+    assert snap["available"] is False and snap["reason"] and set(snap) == {"available", "reason"}
+
+
+@pytest.mark.parametrize(("table", "column", "value"), [
+    ("gpu_lease", "expires_ns", float("inf")), ("gpu_lease", "vram_mib", float("inf")),
+    ("gpu_waiters", "since_ns", float("-inf")), ("gpu_oom", "until_ns", float("inf"))])
+def test_peek_file_reports_an_infinite_number_as_unavailable(tmp_path, table, column, value):
+    _, clock, db, _ = _everything_at_once(tmp_path)
+    _damage(db, table, column, value)
+    snap = peek_file(db, clock)
+    assert snap["available"] is False and f"{table}.{column}" in snap["reason"]
+
+
 def test_peek_file_reads_through_a_query_only_connection(tmp_path, monkeypatch):
     """The second barrier behind mode=ro. The pragma cannot be seen from outside, so it is asked on the look's own
     connection while the look runs (the clock is read in the middle of it)."""

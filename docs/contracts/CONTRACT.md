@@ -153,8 +153,8 @@ clock_ns=time.monotonic_ns)` devolve o mesmo resultado, campo a campo, e é a ú
 e um consumidor somente leitura, como a Agent Bar, não pode fazer isso. Não pede `TelemetrySource`, não lê a GPU e não cria nada:
 arquivo ausente, ou pasta ausente, é `available: false` com o motivo, e os dois continuam ausentes. Caminho que não nomeia arquivo
 (um NUL no texto) também é `available: false` com o motivo.
-Coluna que a leitura usa e que falta, ou que guarda outro tipo (texto num carimbo: o SQLite aceita), também é
-`available: false`, com `tabela.coluna` no motivo (agent-runtime#113). Já um `db_path` que não é `str` nem `PathLike`
+Coluna que a leitura usa e que guarda outro tipo (texto num carimbo: o SQLite aceita) ou um número infinito também é
+`available: false`, com `tabela.coluna` no motivo; coluna que falta, também, com o nome dela no motivo (agent-runtime#113). Já um `db_path` que não é `str` nem `PathLike`
 (`None`, por exemplo) é erro de quem chama e levanta `TypeError`. `clock_ns` tem de ser o relógio com que o árbitro grava
 (`time.monotonic_ns`, o padrão dos dois): com outro relógio as idades não significam nada. Importar `agent_runtime.gpu.arbiter`
 carrega, além da biblioteca padrão, só o pacote `agent_runtime.gpu` com `arbiter`, `policy`, `procs`, `slot` e `telemetry`: nem

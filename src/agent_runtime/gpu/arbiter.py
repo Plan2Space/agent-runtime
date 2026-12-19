@@ -226,6 +226,8 @@ def _cell(row: sqlite3.Row, table: str, column: str, kinds: tuple[type, ...] = _
     value = row[column]
     if not isinstance(value, kinds):
         raise _BadColumn(f"{table}.{column} holds {type(value).__name__}, not {'text' if kinds is _TEXT else 'a number'}")
+    if isinstance(value, float) and not math.isfinite(value):  # SQLite stores infinity, and JSON cannot carry it
+        raise _BadColumn(f"{table}.{column} is not a finite number")
     return value
 
 
@@ -280,7 +282,7 @@ def peek_file(db_path: str | Path, clock_ns: Callable[[], int] = time.monotonic_
                 "lease": lease, "hold": hold, "waiters": waiters, "oom_cool_off": oom}
     except _BadColumn as exc:
         return {"available": False, "reason": str(exc)}
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError) as exc:      # ValueError: sqlite3 cannot decode a name in a damaged schema
         return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
     finally:
         con.close()
