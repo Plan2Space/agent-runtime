@@ -76,7 +76,7 @@ class Recall:
         self._source, self._events, self._enabled = source, Path(events), enabled
         self._timeout_s, self._clock = timeout_s, clock
         self._lock = threading.Lock()
-        self._searching: dict[threading.Thread, float] = {}
+        self._hung: set[threading.Thread] = set()
 
     def recall(self, *, conversation_id: str, project_id: str, query: str, budget_chars: int, target_locality: str,
                allow_local_to_cloud: bool = False) -> RecallResult:
@@ -140,8 +140,8 @@ class Recall:
         if self._source is None:
             return "unavailable", ()
         with self._lock:
-            self._searching = {t: since for t, since in self._searching.items() if t.is_alive()}
-            if any(time.monotonic() - since >= self._timeout_s for since in self._searching.values()):
+            self._hung = {t for t in self._hung if t.is_alive()}
+            if self._hung:
                 return "timeout", ()                             # fonte travada: nao acumular threads
         box: list = []
 
@@ -152,10 +152,11 @@ class Recall:
                 box.append(("unavailable", ()))
 
         thread = threading.Thread(target=run, name="p2s-recall", daemon=True)       # daemon: fonte travada nao segura o processo
-        with self._lock:
-            thread.start()
-            self._searching[thread] = time.monotonic()
+        thread.start()
         thread.join(self._timeout_s)
+        if thread.is_alive():      # desistimos dela: e travada por definicao, sem comparar relogio (resolucao de ~16 ms no Windows)
+            with self._lock:
+                self._hung.add(thread)
         return box[0] if box else ("timeout", ())
 
     def _record(self, event: dict) -> None:
