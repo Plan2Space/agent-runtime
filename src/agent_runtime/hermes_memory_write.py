@@ -19,7 +19,7 @@ from pathlib import Path
 from .durable_file import write_durable
 from .file_lock import LockTimeout, locked
 from .hermes_memory import _HEADER, DELIMITER, parse_entry, project_home, signed_entry
-from .knowledge_recall import _SECRET
+from .knowledge_recall import looks_secret
 
 CHAR_LIMIT = 2200                                    # padrao do Hermes para MEMORY.md
 _NAME = re.compile(r"[A-Za-z0-9._:-]{1,64}")
@@ -69,7 +69,7 @@ def record(root: Path, key: bytes, *, text: str, project_id: str, author: str, l
         body.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise WriteRefused("invalid") from exc
-    if any(_SECRET.search(value) for value in (body, *names)):
+    if any(looks_secret(value) for value in (body, *names)):
         raise WriteRefused("secret")
     path = _memory(root, project_id)
     record_id = uuid.uuid4().hex[:12]
