@@ -108,9 +108,10 @@ def test_a_hung_source_does_not_pile_up_threads(tmp_path):
     source = Source()
     source.search = lambda query, project_id: release.wait(5) and []
     r = recall(tmp_path, source, timeout_s=0.02)
-    before = threading.active_count()
+    before = set(threading.enumerate())     # so as threads da busca: a suite inteira deixa outras vivas
     assert [ask(r).outcome for _ in range(5)] == ["timeout"] * 5
-    assert threading.active_count() <= before + 1
+    started = [t for t in set(threading.enumerate()) - before if t.name == "p2s-recall"]
+    assert len(started) == 1
     release.set()
 
 
