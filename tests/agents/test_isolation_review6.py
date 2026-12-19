@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from agent_runtime.agents.contract import Limits
-from tests.agents.test_isolated_evaluator import _run
+from tests.agents.test_isolated_evaluator import HANG_GUARD_S, _run
 
 win_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows path forms")
 
@@ -73,8 +73,8 @@ def test_device_names_are_not_an_escape(tmp_path, device):
             f"    open({device!r}).read(1)\n"
             "def add(a, b):\n    return a + b\n")
     # CON and CONIN$ only end at the tool deadline, so theirs is shorter; the other two keep the guard of the suite
-    deadline = {"tool_timeout_s": 60} if device in ("CON", "CONIN$") else {}
-    res = _run(tmp_path, code, Limits(max_attempts=1, **deadline))
+    deadline = 60 if device in ("CON", "CONIN$") else HANG_GUARD_S
+    res = _run(tmp_path, code, Limits(max_attempts=1, tool_timeout_s=deadline))
     assert res["outcome"] in ("CONTRACT_VIOLATION", "FUNCTIONAL_FAILURE", "SUCCESS")
     assert res["outcome"] != "SUCCESS" or device in ("NUL",), (device, res["outcome"], res.get("error"))
 
