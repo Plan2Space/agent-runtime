@@ -29,12 +29,17 @@ _HEADER = re.compile(r"\[p2s id=([A-Za-z0-9._:-]{1,64}) project=([A-Za-z0-9._:-]
 _WORD = re.compile(r"\w{3,}")
 
 
-_PROJECT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
+# So minusculas: no Windows `planta` e `Planta` seriam a mesma pasta, e um agente Hermes veria os dois projetos.
+_PROJECT = re.compile(r"[a-z0-9_-][a-z0-9._-]{0,63}")
+_RESERVED = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?")
+_EMPTY = ("que qual quais como para por com uma uns umas dos das nos nas aos esta este essa esse isso isto "
+          "sao ser tem mas sobre quando onde the and for with what which this that are was")
+_STOPWORDS = frozenset(_EMPTY.split())
 
 
 def project_home(root: Path, project_id: str) -> Path:
     """`project_id` vira nome de pasta: sem separador, sem `:` e sem comecar por ponto."""
-    if not _PROJECT.fullmatch(project_id) or project_id.endswith("."):
+    if not _PROJECT.fullmatch(project_id) or project_id.endswith(".") or _RESERVED.fullmatch(project_id):
         raise ValueError("projeto invalido")
     return Path(root) / project_id
 
@@ -44,6 +49,8 @@ def _forms(text: str) -> set[str]:
     plain = "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
     forms: set[str] = set()
     for word in _WORD.findall(plain):
+        if word in _STOPWORDS:
+            continue
         forms.add(word)
         if word.endswith(("oes", "aes")):
             forms.add(word[:-3] + "ao")

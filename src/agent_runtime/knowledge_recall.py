@@ -13,6 +13,7 @@ import json
 import re
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,11 +33,18 @@ _SECRET = re.compile(
     r"|(?i:--(?:password|senha|token|secret|api-key)[ =]{1,8}\S{4})"
     r"|[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/@:]{16,200}@"
     r"|(?i:\s-u\s{1,4}[^\s:]{1,64}:\S{4})|(?i:accountkey\s{0,4}=\s{0,4}\S{8})|(?i:cookie:\s{0,4}\S{1,64}=\S{8})"
-    r"|(?i:\b(?:senha|password|passphrase)\b[^\n]{0,40}?(?:\s(?:é|eh|is)\s|[:=])\s{0,4}\S{4})"
+    r"|(?i:\b(?:senha|password|passphrase|passwd)\b[^\n]{0,40}?(?:(?:\s(?:e|eh|is|era|ficou|fica|sera|foi|virou|was)\s)|['\u2019]s\s|[:=])\s{0,4}\S{4})"
+    r"|(?i:\bSSHPASS\s{0,4}=\s{0,4}\S{3})|(?i:api\.telegram\.org/bot[0-9]{5,}:\S{20})"
     r"|(?i:\bsshpass\s{1,4}-p\s{0,4}\S{3})|\b[0-9]{8,10}:[A-Za-z0-9_-]{35}"
-    r"|(?i:discord(?:app)?\.com/api/webhooks/[0-9]{5,}/\S{20})|(?i:hooks\.slack\.com/(?:services|triggers)/\S{10})")
+    r"|(?i:discord(?:app)?\.com/api/(?:v[0-9]{1,2}/)?webhooks/[0-9]{5,}/\S{20})|(?i:hooks\.slack\.com/(?:services|triggers)/\S{10})")
 _ID = re.compile(r"[A-Za-z0-9._:#/-]{1,128}")
 MAX_ITEM_CHARS = 20_000
+
+
+def looks_secret(value: str) -> bool:
+    """Busca tambem sem acento e sem caracter invisivel: "é" composto, decomposto ou "e" valem o mesmo."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", value) if unicodedata.category(c) not in ("Mn", "Cf"))
+    return bool(_SECRET.search(value) or _SECRET.search(plain))
 
 
 @dataclass(frozen=True)
@@ -124,7 +132,7 @@ class Recall:
             return "integrity"
         if item.locality != "cloud" and target_locality != "local" and not allow_local_to_cloud:
             return "local_only"                                  # localidade desconhecida conta como local
-        if any(_SECRET.search(value) for value in (item.text, item.source, item.author, item.record_id)):
+        if any(looks_secret(value) for value in (item.text, item.source, item.author, item.record_id)):
             return "secret"
         return None
 

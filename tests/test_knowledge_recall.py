@@ -141,7 +141,11 @@ def test_a_slow_source_times_out(tmp_path):
 
 
 @pytest.mark.parametrize("text", ["glpat-abcdefghij1234567890", "https://abcdefghij1234567890@github.com/x",
-                                  "curl -u admin:s3nha123", "a senha é Zx81tail", "my password is hunter2222",
+                                  "curl -u admin:s3nha123", "a senha é Zx81tail",
+                                  "a senha e Zx81tail", "a senha e\u0301 Zx81tail", "a senha ficou Zx81tail",
+                                  "the password's Zx81tail", "SSHPASS=s3nha sshpass -e ssh x",
+                                  "https://ptb.discord.com/api/v10/webhooks/123456789/abcdefghijklmnopqrstuvwx",
+                                  "https://api.telegram.org/bot123456789:abcdefghijklmnopqrstuvwxyz/getMe", "my password is hunter2222",
                                   "sshpass -p s3nha ssh x", "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                   "https://discord.com/api/webhooks/123456789/abcdefghijklmnopqrstuvwx",
                                   "https://hooks.slack.com/services/T000/B000/abcdefgh", "AccountKey=abcdefgh1234", "Cookie: session=abcdefgh1234"])
