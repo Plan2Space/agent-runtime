@@ -140,6 +140,27 @@ def test_a_slow_source_times_out(tmp_path):
     release.set()
 
 
+@pytest.mark.parametrize("text", ["glpat-abcdefghij1234567890", "https://abcdefghij1234567890@github.com/x",
+                                  "curl -u admin:s3nha123", "AccountKey=abcdefgh1234", "Cookie: session=abcdefgh1234"])
+def test_more_secret_shapes_are_omitted(tmp_path, text):
+    assert ask(recall(tmp_path, Source(item("s", text)))).omitted == {"secret": 1}
+
+
+def test_parallel_recalls_of_a_healthy_source_are_not_reported_as_timeouts(tmp_path):
+    class Healthy:
+        def search(self, query, project_id):
+            threading.Event().wait(0.1)
+            return []
+
+    r, outcomes = recall(tmp_path, Healthy()), []
+    threads = [threading.Thread(target=lambda: outcomes.append(ask(r).outcome)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert outcomes == ["ok"] * 4 and len(events(tmp_path)) == 4
+
+
 def test_events_persist_across_instances(tmp_path):
     ask(recall(tmp_path, Source()))
     ask(recall(tmp_path, Source()))

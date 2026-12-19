@@ -18,16 +18,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from .file_lock import locked
+
 # DETECCAO, nao substituicao: item com cara de segredo e omitido INTEIRO, entao nao existe vazamento parcial.
 # Quantificadores limitados e tamanho do item limitado antes daqui (MAX_ITEM_CHARS).
 _SECRET = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16}|(?:sk|rk)_live_[A-Za-z0-9]{10}|gh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}"
+    r"\b(?:(?:glpat-|hf_|npm_|xapp-)[A-Za-z0-9_-]{16}|sk-[A-Za-z0-9_-]{16}|(?:sk|rk)_live_[A-Za-z0-9]{10}|gh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}"
     r"|A[KS]IA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30}|xox[abeoprs]-[A-Za-z0-9-]{10}|eyJ[A-Za-z0-9_-]{15,200}\.)"
     r"|-----BEGIN [A-Z ]{0,40}PRIVATE KEY"
     r"|(?i:\b(?:bearer|basic)\s{1,8}[A-Za-z0-9._~+/=-]{12})"
     r"|[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@]{0,100}:[^\s/@]{1,200}@"
     r"|(?i:(?:api[_-]?key|secret|passw(?:or)?d|senha|pwd|token|access[_-]?key)[A-Za-z0-9_-]{0,40}[\"'`]?\s{0,8}[:=]\s{0,8}\S{4})"
-    r"|(?i:--(?:password|senha|token|secret|api-key)[ =]{1,8}\S{4})")
+    r"|(?i:--(?:password|senha|token|secret|api-key)[ =]{1,8}\S{4})"
+    r"|[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/@:]{16,200}@"
+    r"|(?i:\s-u\s{1,4}[^\s:]{1,64}:\S{4})|(?i:accountkey\s{0,4}=\s{0,4}\S{8})|(?i:cookie:\s{0,4}\S{1,64}=\S{8})")
 _ID = re.compile(r"[A-Za-z0-9._:#/-]{1,128}")
 MAX_ITEM_CHARS = 20_000
 
@@ -61,7 +65,7 @@ class Recall:
         self._source, self._events, self._enabled = source, Path(events), enabled
         self._timeout_s, self._clock = timeout_s, clock
         self._lock = threading.Lock()
-        self._searching: threading.Thread | None = None
+        self._searching: dict[threading.Thread, float] = {}
 
     def recall(self, *, conversation_id: str, project_id: str, query: str, budget_chars: int, target_locality: str,
                allow_local_to_cloud: bool = False) -> RecallResult:
@@ -69,6 +73,8 @@ class Recall:
         if not self._enabled:
             return RecallResult("disabled")                      # nada lido, nada gravado
         started = time.monotonic()
+        if not isinstance(budget_chars, int):
+            budget_chars = 0
         outcome, found = self._search(query, project_id)
         items: list[KnowledgeItem] = []
         omitted: dict[str, int] = {}
@@ -122,8 +128,10 @@ class Recall:
     def _search(self, query: str, project_id: str) -> tuple[str, Sequence[KnowledgeItem]]:
         if self._source is None:
             return "unavailable", ()
-        if self._searching is not None and self._searching.is_alive():
-            return "timeout", ()                                 # fonte travada: nao acumular threads
+        with self._lock:
+            self._searching = {t: since for t, since in self._searching.items() if t.is_alive()}
+            if any(time.monotonic() - since >= self._timeout_s for since in self._searching.values()):
+                return "timeout", ()                             # fonte travada: nao acumular threads
         box: list = []
 
         def run() -> None:
@@ -133,13 +141,14 @@ class Recall:
                 box.append(("unavailable", ()))
 
         thread = threading.Thread(target=run, daemon=True)       # daemon: fonte travada nao segura o processo
-        self._searching = thread
-        thread.start()
+        with self._lock:
+            thread.start()
+            self._searching[thread] = time.monotonic()
         thread.join(self._timeout_s)
         return box[0] if box else ("timeout", ())
 
     def _record(self, event: dict) -> None:
-        with self._lock:
-            self._events.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._events, "a", encoding="utf-8", newline="\n") as handle:
-                handle.write(json.dumps(event, sort_keys=True) + "\n")
+        self._events.parent.mkdir(parents=True, exist_ok=True)
+        lock = self._events.with_name(self._events.name + ".lock")
+        with locked(lock, self._timeout_s), open(self._events, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(event, sort_keys=True) + "\n")
