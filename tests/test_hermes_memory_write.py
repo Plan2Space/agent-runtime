@@ -70,3 +70,22 @@ def test_an_entry_someone_else_edited_is_not_deleted(tmp_path):
     with pytest.raises(WriteRefused, match="modified_entry"):
         forget(tmp_path, KEY, record_id=mine, project_id="p1", confirmed=True)
     assert "nota do Hermes" in path.read_text(encoding="utf-8")
+
+
+def test_forgetting_an_older_version_also_removes_the_newer_ones(tmp_path):
+    old = record(tmp_path, KEY, text="portão velho", **BASE)
+    record(tmp_path, KEY, text="portão novo", supersedes=old, **BASE)
+    assert forget(tmp_path, KEY, record_id=old, project_id="p1", confirmed=True)
+    assert found(tmp_path) == []
+
+
+def test_an_edited_link_in_the_chain_refuses_instead_of_leaving_a_version_current(tmp_path):
+    v1 = record(tmp_path, KEY, text="portão um", **BASE)
+    v2 = record(tmp_path, KEY, text="portão dois", supersedes=v1, **BASE)
+    v3 = record(tmp_path, KEY, text="portão três", supersedes=v2, **BASE)
+    path = tmp_path / "memories" / "MEMORY.md"
+    path.write_text(path.read_text(encoding="utf-8").replace("portão dois", "portão editado"), encoding="utf-8")
+    before = path.read_bytes()
+    with pytest.raises(WriteRefused, match="modified_entry"):
+        forget(tmp_path, KEY, record_id=v3, project_id="p1", confirmed=True)
+    assert path.read_bytes() == before

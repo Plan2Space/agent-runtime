@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .durable_file import write_durable
 from .file_lock import LockTimeout, locked
-from .hermes_memory import DELIMITER, parse_entry, signed_entry
+from .hermes_memory import _HEADER, DELIMITER, parse_entry, signed_entry
 from .knowledge_recall import _SECRET
 
 CHAR_LIMIT = 2200                                    # padrao do Hermes para MEMORY.md
@@ -83,7 +83,7 @@ def record(home: Path, key: bytes, *, text: str, project_id: str, author: str, l
             if len(text_out) > CHAR_LIMIT:
                 raise WriteRefused("memory_full")
             write_durable(path, text_out)
-    except LockTimeout as exc:
+    except (LockTimeout, PermissionError) as exc:                # leitor segurando o arquivo no Windows
         raise WriteRefused("busy") from exc
     return record_id
 
@@ -96,18 +96,26 @@ def forget(home: Path, key: bytes, *, record_id: str, project_id: str, confirmed
     try:
         with _lock(path):
             entries = _entries(path)
-            parsed = {p[0]: (i, p) for i, p in ((i, parse_entry(key, e)) for i, e in enumerate(entries))
-                      if p and p[1] == project_id}
-            if record_id not in parsed:
-                if any(e.startswith(f"[p2s id={record_id} project={project_id} ") for e in entries):
-                    raise WriteRefused("modified_entry")          # alguem escreveu nela: nao apagar as cegas
+            # Grafo pelos cabecalhos, inclusive os que nao conferem: a cadeia inteira sai, nos dois sentidos.
+            claims = []
+            for index, entry in enumerate(entries):
+                match = _HEADER.fullmatch(entry.partition("\n")[0].strip())
+                if match and match.group(2) == project_id:
+                    claims.append((index, match.group(1), match.group(5), parse_entry(key, entry) is not None))
+            chain, grew = {record_id}, True
+            while grew:
+                before = len(chain)
+                for _, own, older, _ in claims:
+                    if older and (own in chain or older in chain):
+                        chain |= {own, older}
+                grew = len(chain) > before
+            members = [claim for claim in claims if claim[1] in chain]
+            if not any(claim[1] == record_id for claim in members):
                 return False
-            drop, current = set(), record_id
-            while current in parsed and parsed[current][0] not in drop:
-                index, fields = parsed[current]
-                drop.add(index)
-                current = fields[4]
+            if not all(claim[3] for claim in members):
+                raise WriteRefused("modified_entry")             # alguem escreveu nela: nao apagar as cegas
+            drop = {claim[0] for claim in members}
             write_durable(path, DELIMITER.join(e for i, e in enumerate(entries) if i not in drop))
-    except LockTimeout as exc:
+    except (LockTimeout, PermissionError) as exc:                # leitor segurando o arquivo no Windows
         raise WriteRefused("busy") from exc
     return True
