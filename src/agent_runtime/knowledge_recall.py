@@ -14,17 +14,22 @@ import re
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+# DETECCAO, nao substituicao: item com cara de segredo e omitido INTEIRO, entao nao existe vazamento parcial.
+# Quantificadores limitados e tamanho do item limitado antes daqui (MAX_ITEM_CHARS).
 _SECRET = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}"
-    r"|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|(?i:\b(?:bearer|basic)\s+(?=[A-Za-z._~+/=-]{0,200}[0-9])[A-Za-z0-9._~+/=-]{12,})"
-    r"|(?i:[A-Za-z0-9_-]{0,40}(?:api[_-]?key|secret|passw(?:or)?d|token|access[_-]?key)[A-Za-z0-9_-]{0,40}"
-    r"[\"']?\s*[:=]\s*(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|[^\s\"',;]{6,}))")
+    r"\b(?:sk-[A-Za-z0-9_-]{16}|(?:sk|rk)_live_[A-Za-z0-9]{10}|gh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}"
+    r"|A[KS]IA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30}|xox[abeoprs]-[A-Za-z0-9-]{10}|eyJ[A-Za-z0-9_-]{15,200}\.)"
+    r"|-----BEGIN [A-Z ]{0,40}PRIVATE KEY"
+    r"|(?i:\b(?:bearer|basic)\s{1,8}[A-Za-z0-9._~+/=-]{12})"
+    r"|[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@]{0,100}:[^\s/@]{1,200}@"
+    r"|(?i:(?:api[_-]?key|secret|passw(?:or)?d|senha|pwd|token|access[_-]?key)[A-Za-z0-9_-]{0,40}[\"'`]?\s{0,8}[:=]\s{0,8}\S{4})"
+    r"|(?i:--(?:password|senha|token|secret|api-key)[ =]{1,8}\S{4})")
+_ID = re.compile(r"[A-Za-z0-9._:#/-]{1,128}")
+MAX_ITEM_CHARS = 20_000
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,7 @@ class Recall:
         self._source, self._events, self._enabled = source, Path(events), enabled
         self._timeout_s, self._clock = timeout_s, clock
         self._lock = threading.Lock()
+        self._searching: threading.Thread | None = None
 
     def recall(self, *, conversation_id: str, project_id: str, query: str, budget_chars: int, target_locality: str,
                allow_local_to_cloud: bool = False) -> RecallResult:
@@ -68,32 +74,56 @@ class Recall:
         omitted: dict[str, int] = {}
         used = 0
         for item in found:
-            text = _SECRET.sub("[segredo removido]", item.text)
-            if item.project_id != project_id:
-                reason = "other_project"
-            elif item.superseded_by:
-                reason = "superseded"
-            elif hashlib.sha256(item.text.encode("utf-8")).hexdigest() != item.sha256:
-                reason = "integrity"
-            elif item.locality != "cloud" and target_locality != "local" and not allow_local_to_cloud:
-                reason = "local_only"                            # localidade desconhecida conta como local
-            elif used + len(text) > budget_chars:
+            reason = self._reject(item, project_id, target_locality, allow_local_to_cloud)
+            if reason is None and used + len(item.text) > budget_chars:
                 reason = "budget"
+            if reason is None:
+                used += len(item.text)
+                items.append(item)
             else:
-                used += len(text)
-                items.append(replace(item, text=text))
-                continue
-            omitted[reason] = omitted.get(reason, 0) + 1
-        self._record({"at": self._clock(), "op": "recall", "conversationId": conversation_id, "projectId": project_id,
-                      "targetLocality": target_locality, "outcome": outcome,
-                      "recordIds": [i.record_id for i in items], "sha256": [i.sha256 for i in items],
-                      "bytes": sum(len(i.text.encode("utf-8")) for i in items), "omitted": omitted,
-                      "latencyMs": round((time.monotonic() - started) * 1000)})
+                omitted[reason] = omitted.get(reason, 0) + 1
+        event = {"at": self._clock(), "op": "recall", "conversationId": conversation_id, "projectId": project_id,
+                 "targetLocality": target_locality, "outcome": outcome,
+                 "recordIds": [i.record_id for i in items], "sha256": [i.sha256 for i in items],
+                 "bytes": sum(len(i.text.encode("utf-8")) for i in items), "omitted": omitted,
+                 "latencyMs": round((time.monotonic() - started) * 1000)}
+        try:
+            self._record(event)
+        except (OSError, TypeError, ValueError):
+            return RecallResult("unavailable")                   # sem evento verificavel, nada e entregue
         return RecallResult(outcome, tuple(items), omitted)
+
+    @staticmethod
+    def _reject(item: object, project_id: str, target_locality: str, allow_local_to_cloud: bool) -> str | None:
+        """O projeto vem antes de qualquer leitura do texto."""
+        if not isinstance(item, KnowledgeItem):
+            return "malformed"
+        if item.project_id != project_id:
+            return "other_project"
+        if item.superseded_by:
+            return "superseded"
+        fields = (item.record_id, item.source, item.author, item.text, item.sha256, item.locality)
+        if not all(isinstance(value, str) for value in fields) or not _ID.fullmatch(item.record_id):
+            return "malformed"
+        if len(item.text) > MAX_ITEM_CHARS or len(item.source) > 200 or len(item.author) > 200:
+            return "too_large"
+        try:
+            digest = hashlib.sha256(item.text.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            return "malformed"
+        if digest != item.sha256:
+            return "integrity"
+        if item.locality != "cloud" and target_locality != "local" and not allow_local_to_cloud:
+            return "local_only"                                  # localidade desconhecida conta como local
+        if any(_SECRET.search(value) for value in (item.text, item.source, item.author, item.record_id)):
+            return "secret"
+        return None
 
     def _search(self, query: str, project_id: str) -> tuple[str, Sequence[KnowledgeItem]]:
         if self._source is None:
             return "unavailable", ()
+        if self._searching is not None and self._searching.is_alive():
+            return "timeout", ()                                 # fonte travada: nao acumular threads
         box: list = []
 
         def run() -> None:
@@ -103,6 +133,7 @@ class Recall:
                 box.append(("unavailable", ()))
 
         thread = threading.Thread(target=run, daemon=True)       # daemon: fonte travada nao segura o processo
+        self._searching = thread
         thread.start()
         thread.join(self._timeout_s)
         return box[0] if box else ("timeout", ())

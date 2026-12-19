@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -77,11 +78,40 @@ def test_local_knowledge_goes_to_the_cloud_only_with_authorization(tmp_path):
     assert [i.record_id for i in ask(r, target_locality="local").items] == ["l"]
 
 
-def test_secrets_are_removed_and_the_hash_of_the_original_is_kept(tmp_path):
-    text = "use OPENAI_API_KEY=abcd1234efgh no teste"
+@pytest.mark.parametrize("text", [
+    "use OPENAI_API_KEY=abcd1234efgh no teste", "postgres://admin:S3nhaForte99@db:5432/x", "senha=Sup3rS3gredo!",
+    "Authorization: Bearer abcdefghijklmnop", "xoxb-1234567890-abcdef", "AIza" + "a" * 35, "sk_live_abcdefgh123456",
+    "ASIAABCDEFGHIJKLMNOP", "--password hunter2222", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "A password: `Zx81 tail99`",
+    "password=abc,SECRETTAIL99", 'password="abc\\"defTAIL"'])
+def test_an_item_that_looks_like_a_secret_is_omitted_whole(tmp_path, text):
     got = ask(recall(tmp_path, Source(item("s", text))))
-    assert "abcd1234efgh" not in got.items[0].text
-    assert got.items[0].sha256 == hashlib.sha256(text.encode()).hexdigest()
+    assert (got.items, got.omitted) == ((), {"secret": 1})
+
+
+def test_malformed_items_are_omitted_and_never_raise(tmp_path):
+    source = Source(None, {"record_id": "d"}, replace(item("a", "x"), text=None), replace(item("b", "x"), text="a\ud800"),
+                    item(7, "x"), item("token=abcd1234efgh", "x"), replace(item("p", "x", project_id="p2"), text=None),
+                    item("big", "y" * 30_000), item("ok", "fica"))
+    got = ask(recall(tmp_path, source), budget_chars=10**6)
+    assert [i.record_id for i in got.items] == ["ok"]
+    assert got.omitted == {"malformed": 6, "other_project": 1, "too_large": 1}
+
+
+def test_an_event_that_cannot_be_written_delivers_nothing_and_does_not_raise(tmp_path):
+    (tmp_path / "events.jsonl").mkdir()
+    got = ask(recall(tmp_path, Source(item("r1", "x"))))
+    assert (got.outcome, got.items) == ("unavailable", ())
+
+
+def test_a_hung_source_does_not_pile_up_threads(tmp_path):
+    release = threading.Event()
+    source = Source()
+    source.search = lambda query, project_id: release.wait(5) and []
+    r = recall(tmp_path, source, timeout_s=0.02)
+    before = threading.active_count()
+    assert [ask(r).outcome for _ in range(5)] == ["timeout"] * 5
+    assert threading.active_count() <= before + 1
+    release.set()
 
 
 def test_budget_is_respected_and_said(tmp_path):
