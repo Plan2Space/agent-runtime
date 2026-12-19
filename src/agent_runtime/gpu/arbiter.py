@@ -212,6 +212,23 @@ def _finite(*values: float) -> bool:
     return all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values)
 
 
+class _BadColumn(Exception):
+    """A column of the arbiter file that the look cannot use. The message names it."""
+
+
+_NUMBER, _TEXT = (int, float), (str,)
+
+
+def _cell(row: sqlite3.Row, table: str, column: str, kinds: tuple[type, ...] = _NUMBER):
+    """``row[column]``, only if it is there and of the right type: SQLite stores text in an INTEGER column without complaint."""
+    if column not in row.keys():  # noqa: SIM118 - a Row iterates its values, not its names
+        raise _BadColumn(f"{table}.{column} is missing")
+    value = row[column]
+    if not isinstance(value, kinds):
+        raise _BadColumn(f"{table}.{column} holds {type(value).__name__}, not {'text' if kinds is _TEXT else 'a number'}")
+    return value
+
+
 def peek_file(db_path: str | Path, clock_ns: Callable[[], int] = time.monotonic_ns) -> dict:
     """READ-ONLY look at an arbiter file: who holds the GPU and who waits, for dashboards (MC-15). It needs no ``GpuArbiter``
     (whose constructor creates the folder and writes the schema) and no ``TelemetrySource``, so a consumer that must never
@@ -237,23 +254,32 @@ def peek_file(db_path: str | Path, clock_ns: Callable[[], int] = time.monotonic_
         con.execute("PRAGMA query_only=ON")
         now = clock_ns()
 
-        def age(stamp_ns):
-            return None if stamp_ns is None or stamp_ns > now else (now - stamp_ns) / NS_PER_S
+        def age(row, table, column):
+            stamp_ns = _cell(row, table, column)
+            return None if stamp_ns > now else (now - stamp_ns) / NS_PER_S
 
         gpu = con.execute("SELECT value FROM gpu_state WHERE key='gpu_uuid'").fetchone()
         lease = con.execute("SELECT * FROM gpu_lease LIMIT 1").fetchone()
         hold = con.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
-        waiters = [{"owner": r["owner"], "workload": r["workload"], "reason": r["reason"], "queued_s": age(r["since_ns"])}
+        waiters = [{"owner": _cell(r, "gpu_waiters", "owner", _TEXT), "workload": _cell(r, "gpu_waiters", "workload", _TEXT),
+                    "reason": _cell(r, "gpu_waiters", "reason", _TEXT), "queued_s": age(r, "gpu_waiters", "since_ns")}
                    for r in con.execute("SELECT owner,workload,reason,since_ns FROM gpu_waiters ORDER BY since_ns")]
-        oom = [{"workload": r["workload"], "count": r["count"], "cool_off_s": max(0.0, (r["until_ns"] - now) / NS_PER_S)}
+        oom = [{"workload": _cell(r, "gpu_oom", "workload", _TEXT), "count": _cell(r, "gpu_oom", "count"),
+                "cool_off_s": max(0.0, (_cell(r, "gpu_oom", "until_ns") - now) / NS_PER_S)}
                for r in con.execute("SELECT workload,count,until_ns FROM gpu_oom WHERE until_ns>?", (now,))]
-        return {"available": True, "gpu_uuid": gpu["value"] if gpu else None,
-                "lease": None if lease is None else {"owner": lease["owner"], "workload": lease["workload"], "vram_mib": lease["vram_mib"],
-                                                    "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"]),
-                                                    "expires_in_s": (lease["expires_ns"] - now) / NS_PER_S,
-                                                    "expired": now >= lease["expires_ns"]},
-                "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "held_s": age(hold["since_ns"])},
-                "waiters": waiters, "oom_cool_off": oom}
+        if lease is not None:
+            expires_ns = _cell(lease, "gpu_lease", "expires_ns")
+            lease = {"owner": _cell(lease, "gpu_lease", "owner", _TEXT), "workload": _cell(lease, "gpu_lease", "workload", _TEXT),
+                     "vram_mib": _cell(lease, "gpu_lease", "vram_mib"), "pid": _cell(lease, "gpu_lease", "pid"),
+                     "token": _cell(lease, "gpu_lease", "token"), "held_s": age(lease, "gpu_lease", "granted_ns"),
+                     "expires_in_s": (expires_ns - now) / NS_PER_S, "expired": now >= expires_ns}
+        if hold is not None:
+            hold = {"owner": _cell(hold, "gpu_hold", "owner", _TEXT), "why": _cell(hold, "gpu_hold", "why", _TEXT),
+                    "held_s": age(hold, "gpu_hold", "since_ns")}
+        return {"available": True, "gpu_uuid": _cell(gpu, "gpu_state", "value", _TEXT) if gpu else None,
+                "lease": lease, "hold": hold, "waiters": waiters, "oom_cool_off": oom}
+    except _BadColumn as exc:
+        return {"available": False, "reason": str(exc)}
     except sqlite3.Error as exc:
         return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
     finally:

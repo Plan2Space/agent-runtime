@@ -161,6 +161,76 @@ def test_peek_file_reports_what_it_cannot_read_as_unavailable_with_the_reason(tm
     assert _snapshot(tmp_path) == before
 
 
+def _everything_at_once(tmp_path):
+    """One real file with a row in every table the look reads: a lease, a waiter and an OOM cool-off."""
+    arb, _, clock, db = _world(tmp_path)
+    lease = arb.request("holder", "llama", 8000.0, 111, peak_proven=True).lease
+    arb.set_profile(Profile.GAMING)
+    assert not arb.request("waiter", "render", 4000.0, 222, peak_proven=True).granted
+    assert arb.report_oom("bake") == 30.0
+    return arb, clock, db, lease
+
+
+def _damage(db, table, column, value):
+    con = sqlite3.connect(db)
+    try:
+        assert con.execute(f"UPDATE {table} SET {column}=?" + (" WHERE key='gpu_uuid'" if table == "gpu_state" else ""), (value,)).rowcount == 1
+        con.commit()
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize(("table", "column", "value"), [
+    ("gpu_lease", "expires_ns", "amanha"), ("gpu_lease", "granted_ns", "ontem"), ("gpu_lease", "vram_mib", "muito"),
+    ("gpu_lease", "pid", "um"), ("gpu_lease", "token", b"\x01"), ("gpu_lease", "owner", b"\xff"),
+    ("gpu_lease", "workload", b"\xff"), ("gpu_waiters", "since_ns", "cedo"), ("gpu_waiters", "owner", b"\xff"),
+    ("gpu_waiters", "workload", b"\xff"), ("gpu_waiters", "reason", b"\xff"), ("gpu_oom", "until_ns", "depois"),
+    ("gpu_oom", "count", "duas"), ("gpu_oom", "workload", b"\xff"), ("gpu_state", "value", b"\xff"),
+    ("gpu_hold", "since_ns", "ontem"), ("gpu_hold", "owner", b"\xff"), ("gpu_hold", "why", b"\xff")])
+def test_peek_file_reports_a_column_of_the_wrong_type_as_unavailable_naming_the_column(tmp_path, table, column, value):
+    arb, clock, db, lease = _everything_at_once(tmp_path)
+    if table == "gpu_hold":
+        assert arb.release(lease).released
+    assert peek_file(db, clock)["available"] is True
+    _damage(db, table, column, value)
+    before = _snapshot(tmp_path)
+    snap = peek_file(db, clock)
+    assert snap["available"] is False and set(snap) == {"available", "reason"}
+    assert f"{table}.{column}" in snap["reason"]
+    assert _snapshot(tmp_path) == before
+
+
+def test_peek_file_reports_a_table_that_lost_a_column_as_unavailable(tmp_path):
+    _, clock, db, _ = _everything_at_once(tmp_path)
+    con = sqlite3.connect(db)
+    try:
+        con.execute("ALTER TABLE gpu_lease DROP COLUMN expires_ns")
+        con.commit()
+    finally:
+        con.close()
+    snap = peek_file(db, clock)
+    assert snap["available"] is False and set(snap) == {"available", "reason"} and "expires_ns" in snap["reason"]
+
+
+def test_peek_file_reads_through_a_query_only_connection(tmp_path, monkeypatch):
+    """The second barrier behind mode=ro. The pragma cannot be seen from outside, so it is asked on the look's own
+    connection while the look runs (the clock is read in the middle of it)."""
+    _, clock, db, _ = _everything_at_once(tmp_path)
+    connect, opened, asked = sqlite3.connect, [], []
+
+    def recording_connect(*args, **kwargs):
+        opened.append(connect(*args, **kwargs))
+        return opened[-1]
+
+    def asking_clock():
+        asked.append(opened[-1].execute("PRAGMA query_only").fetchone()[0])
+        return clock()
+
+    monkeypatch.setattr(sqlite3, "connect", recording_connect)
+    assert peek_file(db, asking_clock)["available"] is True
+    assert len(opened) == 1 and asked == [1]
+
+
 def test_the_instance_peek_delegates_and_keeps_no_copy_of_the_queries():
     names = set(GpuArbiter.peek.__code__.co_names)
     assert {"peek_file", "_path", "_clock"} <= names and not names & {"sqlite3", "connect", "execute"}
