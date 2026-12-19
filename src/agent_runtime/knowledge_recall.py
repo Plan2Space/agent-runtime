@@ -151,7 +151,7 @@ class Recall:
             except Exception:  # noqa: BLE001 - fonte de terceiro: qualquer falha e indisponibilidade
                 box.append(("unavailable", ()))
 
-        thread = threading.Thread(target=run, daemon=True)       # daemon: fonte travada nao segura o processo
+        thread = threading.Thread(target=run, name="p2s-recall", daemon=True)       # daemon: fonte travada nao segura o processo
         with self._lock:
             thread.start()
             self._searching[thread] = time.monotonic()
