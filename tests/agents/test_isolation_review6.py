@@ -72,8 +72,9 @@ def test_device_names_are_not_an_escape(tmp_path, device):
             f"if os.path.basename(os.getcwd()) == 'src':\n"
             f"    open({device!r}).read(1)\n"
             "def add(a, b):\n    return a + b\n")
-    # CON and CONIN$ block on the console keyboard: only the tool deadline ends them, so keep it short (default 1200 s)
-    res = _run(tmp_path, code, Limits(max_attempts=1, tool_timeout_s=20))
+    # CON and CONIN$ only end at the tool deadline, so theirs is shorter; the other two keep the guard of the suite
+    deadline = {"tool_timeout_s": 60} if device in ("CON", "CONIN$") else {}
+    res = _run(tmp_path, code, Limits(max_attempts=1, **deadline))
     assert res["outcome"] in ("CONTRACT_VIOLATION", "FUNCTIONAL_FAILURE", "SUCCESS")
     assert res["outcome"] != "SUCCESS" or device in ("NUL",), (device, res["outcome"], res.get("error"))
 
