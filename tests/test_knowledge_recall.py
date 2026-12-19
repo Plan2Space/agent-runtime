@@ -141,7 +141,10 @@ def test_a_slow_source_times_out(tmp_path):
 
 
 @pytest.mark.parametrize("text", ["glpat-abcdefghij1234567890", "https://abcdefghij1234567890@github.com/x",
-                                  "curl -u admin:s3nha123", "AccountKey=abcdefgh1234", "Cookie: session=abcdefgh1234"])
+                                  "curl -u admin:s3nha123", "a senha é Zx81tail", "my password is hunter2222",
+                                  "sshpass -p s3nha ssh x", "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                  "https://discord.com/api/webhooks/123456789/abcdefghijklmnopqrstuvwx",
+                                  "https://hooks.slack.com/services/T000/B000/abcdefgh", "AccountKey=abcdefgh1234", "Cookie: session=abcdefgh1234"])
 def test_more_secret_shapes_are_omitted(tmp_path, text):
     assert ask(recall(tmp_path, Source(item("s", text)))).omitted == {"secret": 1}
 

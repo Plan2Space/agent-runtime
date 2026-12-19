@@ -31,7 +31,10 @@ _SECRET = re.compile(
     r"|(?i:(?:api[_-]?key|secret|passw(?:or)?d|senha|pwd|token|access[_-]?key)[A-Za-z0-9_-]{0,40}[\"'`]?\s{0,8}[:=]\s{0,8}\S{4})"
     r"|(?i:--(?:password|senha|token|secret|api-key)[ =]{1,8}\S{4})"
     r"|[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/@:]{16,200}@"
-    r"|(?i:\s-u\s{1,4}[^\s:]{1,64}:\S{4})|(?i:accountkey\s{0,4}=\s{0,4}\S{8})|(?i:cookie:\s{0,4}\S{1,64}=\S{8})")
+    r"|(?i:\s-u\s{1,4}[^\s:]{1,64}:\S{4})|(?i:accountkey\s{0,4}=\s{0,4}\S{8})|(?i:cookie:\s{0,4}\S{1,64}=\S{8})"
+    r"|(?i:\b(?:senha|password|passphrase)\b[^\n]{0,40}?(?:\s(?:é|eh|is)\s|[:=])\s{0,4}\S{4})"
+    r"|(?i:\bsshpass\s{1,4}-p\s{0,4}\S{3})|\b[0-9]{8,10}:[A-Za-z0-9_-]{35}"
+    r"|(?i:discord(?:app)?\.com/api/webhooks/[0-9]{5,}/\S{20})|(?i:hooks\.slack\.com/(?:services|triggers)/\S{10})")
 _ID = re.compile(r"[A-Za-z0-9._:#/-]{1,128}")
 MAX_ITEM_CHARS = 20_000
 
