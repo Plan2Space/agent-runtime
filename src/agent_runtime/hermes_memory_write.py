@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .durable_file import write_durable
 from .file_lock import LockTimeout, locked
-from .hermes_memory import _HEADER, DELIMITER, parse_entry, signed_entry
+from .hermes_memory import _HEADER, DELIMITER, parse_entry, project_home, signed_entry
 from .knowledge_recall import _SECRET
 
 CHAR_LIMIT = 2200                                    # padrao do Hermes para MEMORY.md
@@ -35,11 +35,14 @@ def _entries(path: Path) -> list[str]:
     return [e.strip() for e in path.read_text(encoding="utf-8-sig").split(DELIMITER) if e.strip()]
 
 
-def _memory(home: Path) -> Path:
-    if not Path(home).is_dir():
+def _memory(root: Path, project_id: str) -> Path:
+    if not Path(root).is_dir():
         raise WriteRefused("no_home")
-    path = Path(home) / "memories" / "MEMORY.md"
-    path.parent.mkdir(exist_ok=True)
+    try:
+        path = project_home(root, project_id) / "memories" / "MEMORY.md"
+    except ValueError as exc:
+        raise WriteRefused("invalid") from exc
+    path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -47,9 +50,11 @@ def _lock(path: Path):
     return locked(path.with_name(path.name + ".lock"))
 
 
-def record(home: Path, key: bytes, *, text: str, project_id: str, author: str, locality: str, confirmed: bool,
-           supersedes: str | None = None) -> str:
-    """Devolve o id da entrada. `confirmed` e o comando da pessoa: nada e gravado sozinho."""
+def record(root: Path, key: bytes, *, text: str, project_id: str, author: str, locality: str, confirmed: bool,
+           supersedes: str | None = None, char_limit: int = CHAR_LIMIT) -> str:
+    """Devolve o id da entrada. `confirmed` e o comando da pessoa: nada e gravado sozinho. A versao substituida SAI do
+    arquivo: se ficasse, remover a nova (o Hermes pode) faria a invalidada voltar a valer. `char_limit` acompanha o
+    `memory.memory_char_limit` do home."""
     if confirmed is not True:
         raise WriteRefused("not_confirmed")
     body = text.strip()
@@ -66,7 +71,7 @@ def record(home: Path, key: bytes, *, text: str, project_id: str, author: str, l
         raise WriteRefused("invalid") from exc
     if any(_SECRET.search(value) for value in (body, *names)):
         raise WriteRefused("secret")
-    path = _memory(home)
+    path = _memory(root, project_id)
     record_id = uuid.uuid4().hex[:12]
     entry = signed_entry(key, record_id=record_id, project_id=project_id, author=author, locality=locality,
                          body=body, supersedes=supersedes)
@@ -77,10 +82,9 @@ def record(home: Path, key: bytes, *, text: str, project_id: str, author: str, l
                 mine = [p for p in (parse_entry(key, e) for e in entries) if p and p[1] == project_id]
                 if not any(p[0] == supersedes for p in mine):
                     raise WriteRefused("unknown_superseded")      # so se invalida o que existe NESTE projeto
-                if any(p[4] == supersedes for p in mine):
-                    raise WriteRefused("already_superseded")      # uma cadeia, sem duas versoes "atuais"
+                entries = [e for e in entries if (parse_entry(key, e) or (None, None))[:2] != (supersedes, project_id)]
             text_out = DELIMITER.join([*entries, entry])
-            if len(text_out) > CHAR_LIMIT:
+            if len(text_out) > char_limit:
                 raise WriteRefused("memory_full")
             write_durable(path, text_out)
     except (LockTimeout, PermissionError) as exc:                # leitor segurando o arquivo no Windows
@@ -88,11 +92,11 @@ def record(home: Path, key: bytes, *, text: str, project_id: str, author: str, l
     return record_id
 
 
-def forget(home: Path, key: bytes, *, record_id: str, project_id: str, confirmed: bool) -> bool:
-    """Esquece o FATO: a entrada e as versoes que ela substituiu (senao a antiga voltaria a valer)."""
+def forget(root: Path, key: bytes, *, record_id: str, project_id: str, confirmed: bool) -> bool:
+    """Apaga a entrada e as ligadas a ela por `supersedes` que ainda estejam no arquivo."""
     if confirmed is not True:
         raise WriteRefused("not_confirmed")
-    path = _memory(home)
+    path = _memory(root, project_id)
     try:
         with _lock(path):
             entries = _entries(path)
@@ -110,7 +114,7 @@ def forget(home: Path, key: bytes, *, record_id: str, project_id: str, confirmed
                         chain |= {own, older}
                 grew = len(chain) > before
             members = [claim for claim in claims if claim[1] in chain]
-            if not any(claim[1] == record_id for claim in members):
+            if not members:
                 return False
             if not all(claim[3] for claim in members):
                 raise WriteRefused("modified_entry")             # alguem escreveu nela: nao apagar as cegas
