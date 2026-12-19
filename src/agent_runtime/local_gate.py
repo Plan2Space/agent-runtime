@@ -270,19 +270,20 @@ def _git(cwd: Path, *a: str, env: dict[str, str] | None = None, check: bool = Tr
                           errors="replace").stdout
 
 
-def pr_risk(wt: Path, base_ref: str, repo: str, env: dict[str, str]) -> tuple[str, list[str]]:
-    """Risk of the diff by the runtime classifier. Labels are not read, so the level can only be the files' one;
-    renames count as removed + added, which never lowers it."""
+def pr_risk(wt: Path, base_ref: str, repo: str, env: dict[str, str],
+            labels: Iterable[str] = ()) -> tuple[str, list[str]]:
+    """Risk of the diff and the PR labels by the runtime classifier. Renames count as removed + added, which never
+    lowers it. ``--text``: a ``.gitattributes`` in the PR cannot hide a test's patch."""
     rng = f"{base_ref}...HEAD"
     changes: dict[str, dict[str, Any]] = {}
     status = {"A": "added", "D": "removed"}
-    for line in _git(wt, "-c", "core.quotepath=off", "diff", "--name-status", "--no-renames", rng,
-                     env=env).splitlines():
-        code, path = line.split("\t", 1)
-        patch = _git(wt, "diff", "--no-renames", "--no-ext-diff", rng, "--", path, env=env)
+    fields = _git(wt, "diff", "--name-status", "-z", "--no-renames", rng, env=env).split("\0")
+    for code, path in zip(fields[::2], fields[1::2], strict=False):
+        patch = _git(wt, "diff", "--text", "--no-renames", "--no-ext-diff", "--no-textconv", rng, "--",
+                     f":(literal){path}", env=env)
         at = patch.find("\n@@")
         changes[path] = {"status": status.get(code[0], "modified"), "patch": patch[at + 1:] if at >= 0 else None}
-    return classify_risk(list(changes), file_changes=changes, repo=repo)
+    return classify_risk(list(changes), labels, file_changes=changes, repo=repo)
 
 
 def clone_dir(root: Path, name: str) -> Path:
@@ -322,7 +323,7 @@ def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
         behind = int(_git(wt, "rev-list", "--count", f"HEAD..{base_ref}", env=env))
         diff = _git(wt, "diff", f"{base_ref}...HEAD", env=env)
         files = _git(wt, "diff", "--name-only", "--no-renames", f"{base_ref}...HEAD", env=env).splitlines()
-        risk, risk_reasons = pr_risk(wt, base_ref, pr["repo"], env)
+        risk, risk_reasons = pr_risk(wt, base_ref, pr["repo"], env, pr.get("labels", ()))
         tree = frozenset(f for ref in (base_ref, "HEAD")
                          for f in _git(wt, "ls-tree", "-r", "--name-only", ref, env=env).splitlines())
         (out / "diff.patch").write_text(diff, encoding="utf-8")
@@ -607,10 +608,10 @@ def publish(repo: str, sha: str, status: dict, gh: Callable = gh, sleep: Callabl
 def fetch_pr(repo: str, number: int, gh: Callable = gh) -> dict[str, Any]:
     owner, name = repo.split("/")
     q = ("query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p)"
-         "{state headRefOid baseRefName body}}}")
+         "{state headRefOid baseRefName body labels(first:100){nodes{name}}}}}")
     r = gh(["api", "graphql", "-f", f"query={q}", "-f", f"o={owner}", "-f", f"n={name}", "-F", f"p={number}"])
     if r.returncode != 0:
         raise RuntimeError(f"gh graphql failed: {r.stderr.strip()[:300]}")
     p = json.loads(r.stdout)["data"]["repository"]["pullRequest"]
     return {"repo": repo, "number": number, "state": p["state"], "sha": p["headRefOid"], "base": p["baseRefName"],
-            "body": p["body"] or ""}
+            "body": p["body"] or "", "labels": [n["name"] for n in (p.get("labels") or {}).get("nodes", [])]}

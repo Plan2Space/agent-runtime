@@ -201,6 +201,27 @@ def test_a_removed_assert_in_a_test_file_is_reported_high(ws):
     assert rep["risk"] == "HIGH" and any("weakens tests" in r for r in rep["risk_reasons"])
 
 
+@pytest.mark.parametrize("label,attrs,risk", [("risk:high", "", "HIGH"), ("", "*.py -diff\n", "HIGH")])
+def test_risk_is_not_lowered_by_labels_or_gitattributes(ws, label, attrs, risk):
+    root, pr = ws
+    origin = root / "origin"
+    git(origin, "checkout", "-q", "main")
+    (origin / "tests").mkdir()
+    (origin / "tests" / "test_a.py").write_text("def test_a():\n    assert 1\n    assert 2\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-qm", "test")
+    git(origin, "checkout", "-qb", "low")
+    if attrs:
+        (origin / ".gitattributes").write_text(attrs)
+        (origin / "tests" / "test_a.py").write_text("def test_a():\n    assert 1\n")
+    else:
+        (origin / "notes.md").write_text("x\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-qm", "low")
+    rep = lg.run_gate({**pr, "sha": git(origin, "rev-parse", "low"), "labels": [label] if label else []}, root)
+    assert rep["risk"] == risk
+
+
 # ---- local model
 def ask(answer, results=("PASS",), diff="+x", tokens=100, tags=lambda: ["qwen3:14b"]):
     def post(url, body, timeout):
