@@ -1,23 +1,24 @@
 """hermes_memory_write.py — gravacao CONTROLADA na memoria curada do Hermes. DECISAO PENDENTE DO OWNER.
 
 A SPEC P2S-RUNTIME-HERMES-SHARED-INTELLIGENCE-001 (proposta) e somente leitura. Este modulo so entra com a SPEC de
-gravacao aprovada. Regras: so por comando confirmado da pessoa; proveniencia obrigatoria; versao por `supersedes`
-(a entrada antiga fica); sem segredo; o texto nao pode forjar cabecalho nem separador; limite do Hermes respeitado.
+gravacao aprovada. Regras: so por comando confirmado da pessoa (`confirmed is True`); proveniencia assinada; versao por
+`supersedes` sem bifurcacao; sem segredo; o texto nao pode forjar cabecalho nem separador; limite do Hermes respeitado.
+
+`locality=local` e RECUSADA: o Hermes poe o MEMORY.md inteiro no prompt do modelo dele, sem olhar cabecalho nem
+projeto. Pelo mesmo motivo o isolamento por projeto vale para o NOSSO recall, nao para um agente Hermes.
 
 Protocolo do Hermes (HEAD 048096d): trava no byte 0 de `MEMORY.md.lock`, releitura dentro da trava, escrita atomica.
 O Hermes real tambem varre ameacas na escrita dele; esta gravacao NAO faz essa varredura.
 """
 from __future__ import annotations
 
-import contextlib
-import os
 import re
 import uuid
-from collections.abc import Iterator
 from pathlib import Path
 
 from .durable_file import write_durable
-from .hermes_memory import DELIMITER
+from .file_lock import LockTimeout, locked
+from .hermes_memory import DELIMITER, parse_entry, signed_entry
 from .knowledge_recall import _SECRET
 
 CHAR_LIMIT = 2200                                    # padrao do Hermes para MEMORY.md
@@ -28,35 +29,10 @@ class WriteRefused(ValueError):
     """O motivo e um codigo curto, sem o texto."""
 
 
-@contextlib.contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    with open(path.with_name(path.name + ".lock"), "a+b") as handle:
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            yield
-
-
 def _entries(path: Path) -> list[str]:
     if not path.exists():
         return []
     return [e.strip() for e in path.read_text(encoding="utf-8-sig").split(DELIMITER) if e.strip()]
-
-
-def _save(path: Path, entries: list[str]) -> None:
-    text = DELIMITER.join(entries)
-    if len(text) > CHAR_LIMIT:
-        raise WriteRefused("memory_full")
-    write_durable(path, text)
 
 
 def _memory(home: Path) -> Path:
@@ -67,42 +43,71 @@ def _memory(home: Path) -> Path:
     return path
 
 
-def record(home: Path, *, text: str, project_id: str, author: str, locality: str, confirmed: bool,
+def _lock(path: Path):
+    return locked(path.with_name(path.name + ".lock"))
+
+
+def record(home: Path, key: bytes, *, text: str, project_id: str, author: str, locality: str, confirmed: bool,
            supersedes: str | None = None) -> str:
     """Devolve o id da entrada. `confirmed` e o comando da pessoa: nada e gravado sozinho."""
-    if not confirmed:
+    if confirmed is not True:
         raise WriteRefused("not_confirmed")
     body = text.strip()
-    if not body or locality not in ("local", "cloud"):
-        raise WriteRefused("invalid")
-    if not all(_NAME.fullmatch(v) for v in (project_id, author[:64], supersedes or "x")) or len(author) > 64:
+    if locality == "local":
+        raise WriteRefused("local_not_allowed")
+    names = (project_id, author, supersedes or "x")
+    if not body or locality != "cloud" or len(key) < 16 or not all(_NAME.fullmatch(v) for v in names):
         raise WriteRefused("invalid")
     if "§" in body or "[p2s " in body or "\r" in body:
         raise WriteRefused("forged_structure")
-    if _SECRET.search(body):
+    try:
+        body.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise WriteRefused("invalid") from exc
+    if any(_SECRET.search(value) for value in (body, *names)):
         raise WriteRefused("secret")
     path = _memory(home)
     record_id = uuid.uuid4().hex[:12]
-    tail = f" supersedes={supersedes}" if supersedes else ""
-    entry = f"[p2s id={record_id} project={project_id} author={author} locality={locality}{tail}]\n{body}"
-    with _locked(path):
-        entries = _entries(path)
-        if supersedes and not any(e.startswith(f"[p2s id={supersedes} project={project_id} ") for e in entries):
-            raise WriteRefused("unknown_superseded")      # so se invalida o que existe NESTE projeto
-        _save(path, [*entries, entry])
+    entry = signed_entry(key, record_id=record_id, project_id=project_id, author=author, locality=locality,
+                         body=body, supersedes=supersedes)
+    try:
+        with _lock(path):
+            entries = _entries(path)
+            if supersedes:
+                mine = [p for p in (parse_entry(key, e) for e in entries) if p and p[1] == project_id]
+                if not any(p[0] == supersedes for p in mine):
+                    raise WriteRefused("unknown_superseded")      # so se invalida o que existe NESTE projeto
+                if any(p[4] == supersedes for p in mine):
+                    raise WriteRefused("already_superseded")      # uma cadeia, sem duas versoes "atuais"
+            text_out = DELIMITER.join([*entries, entry])
+            if len(text_out) > CHAR_LIMIT:
+                raise WriteRefused("memory_full")
+            write_durable(path, text_out)
+    except LockTimeout as exc:
+        raise WriteRefused("busy") from exc
     return record_id
 
 
-def forget(home: Path, *, record_id: str, project_id: str, confirmed: bool) -> bool:
-    """Apaga uma entrada do projeto. Devolve False se nao existe."""
-    if not confirmed:
+def forget(home: Path, key: bytes, *, record_id: str, project_id: str, confirmed: bool) -> bool:
+    """Esquece o FATO: a entrada e as versoes que ela substituiu (senao a antiga voltaria a valer)."""
+    if confirmed is not True:
         raise WriteRefused("not_confirmed")
     path = _memory(home)
-    prefix = f"[p2s id={record_id} project={project_id} "
-    with _locked(path):
-        entries = _entries(path)
-        kept = [e for e in entries if not e.startswith(prefix)]
-        if len(kept) == len(entries):
-            return False
-        write_durable(path, DELIMITER.join(kept))
+    try:
+        with _lock(path):
+            entries = _entries(path)
+            parsed = {p[0]: (i, p) for i, p in ((i, parse_entry(key, e)) for i, e in enumerate(entries))
+                      if p and p[1] == project_id}
+            if record_id not in parsed:
+                if any(e.startswith(f"[p2s id={record_id} project={project_id} ") for e in entries):
+                    raise WriteRefused("modified_entry")          # alguem escreveu nela: nao apagar as cegas
+                return False
+            drop, current = set(), record_id
+            while current in parsed and parsed[current][0] not in drop:
+                index, fields = parsed[current]
+                drop.add(index)
+                current = fields[4]
+            write_durable(path, DELIMITER.join(e for i, e in enumerate(entries) if i not in drop))
+    except LockTimeout as exc:
+        raise WriteRefused("busy") from exc
     return True
