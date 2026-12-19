@@ -18,9 +18,10 @@ import hashlib
 import hmac
 import re
 import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .knowledge_recall import KnowledgeItem
+from .knowledge_recall import KnowledgeItem, looks_secret
 
 DELIMITER = "\n§\n"
 MAX_FILE_BYTES = 1_000_000
@@ -115,3 +116,52 @@ class HermesMemorySource:
                                        sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(), project_id=project,
                                        locality=locality, superseded_by=superseded.get((project, record_id))))
         return found
+
+
+@dataclass(frozen=True)
+class ListedEntry:
+    record_id: str
+    author: str
+    locality: str
+    supersedes: str | None
+    text: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class Listing:
+    entries: tuple[ListedEntry, ...] = ()
+    omitted: dict[str, int] = field(default_factory=dict)      # unsigned | other_project | secret
+    used_chars: int = 0                                        # do arquivo inteiro, o que conta no limite do Hermes
+
+
+def list_entries(root: Path, key: bytes, project_id: str) -> Listing:
+    """Para a pessoa ver o que esta guardado: as entradas assinadas do projeto; o resto so e contado, sem texto."""
+    if len(key) < 16:
+        raise ValueError("chave curta")
+    root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError("raiz configurada do Hermes nao existe")
+    path = project_home(root, project_id) / "memories" / "MEMORY.md"
+    if not path.exists():
+        return Listing()
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError("MEMORY.md maior que o limite")
+    content = path.read_text(encoding="utf-8-sig")
+    entries: list[ListedEntry] = []
+    omitted: dict[str, int] = {}
+    for raw in filter(None, (e.strip() for e in content.split(DELIMITER))):
+        parsed = parse_entry(key, raw)
+        if parsed is None:
+            reason = "unsigned"
+        elif parsed[1] != project_id:
+            reason = "other_project"
+        elif looks_secret(parsed[5]):
+            reason = "secret"
+        else:
+            record_id, _, author, locality, supersedes, body = parsed
+            entries.append(ListedEntry(record_id, author, locality, supersedes, body,
+                                       hashlib.sha256(body.encode("utf-8")).hexdigest()))
+            continue
+        omitted[reason] = omitted.get(reason, 0) + 1
+    return Listing(tuple(entries), omitted, len(content))

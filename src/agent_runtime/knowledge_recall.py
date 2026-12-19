@@ -79,7 +79,8 @@ class Recall:
         self._hung: set[threading.Thread] = set()
 
     def recall(self, *, conversation_id: str, project_id: str, query: str, budget_chars: int, target_locality: str,
-               allow_local_to_cloud: bool = False) -> RecallResult:
+               allow_local_to_cloud: bool = False, turn_id: str | None = None, provider: str | None = None,
+               model: str | None = None) -> RecallResult:
         """Nunca levanta por falha da fonte: o envio de quem chamou segue sem o conhecimento."""
         if not self._enabled:
             return RecallResult("disabled")                      # nada lido, nada gravado
@@ -104,6 +105,9 @@ class Recall:
                  "recordIds": [i.record_id for i in items], "sha256": [i.sha256 for i in items],
                  "bytes": sum(len(i.text.encode("utf-8")) for i in items), "omitted": omitted,
                  "latencyMs": round((time.monotonic() - started) * 1000)}
+        # So identificadores: nada de texto livre no evento. Quem nao sabe, nao manda, e o campo nao existe.
+        asked = {"turnId": turn_id, "provider": provider, "model": model}
+        event.update({k: v for k, v in asked.items() if isinstance(v, str) and _ID.fullmatch(v)})
         try:
             self._record(event)
         except (OSError, TypeError, ValueError):

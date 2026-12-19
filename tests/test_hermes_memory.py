@@ -1,11 +1,17 @@
 """Read-only source over the Hermes curated memory file. Synthetic files, no Hermes code runs."""
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
 
-from agent_runtime.hermes_memory import DELIMITER, HermesMemorySource, signed_entry
+from agent_runtime.hermes_memory import (
+    DELIMITER,
+    HermesMemorySource,
+    list_entries,
+    signed_entry,
+)
 from agent_runtime.knowledge_recall import Recall
 
 
@@ -86,3 +92,22 @@ def test_each_project_has_its_own_home_and_a_bad_id_is_refused(tmp_path):
 def test_empty_words_do_not_make_an_entry_relevant(tmp_path):
     home(tmp_path, entry("a", "a regra que vale para todos com calma"))
     assert ids(tmp_path, "que horas para com isso") == []
+
+
+def test_listing_returns_every_signed_entry_of_the_project_and_only_counts_the_rest(tmp_path):
+    secret = entry("s", "senha: hunter2abc")
+    home(tmp_path, entry("a", "portão velho"), entry("b", "portão novo", supersedes="a"), "sem cabeçalho",
+         entry("x", "outro", project="p2"), secret)
+    got = list_entries(tmp_path, KEY, "p1")
+    assert [(e.record_id, e.author, e.locality, e.supersedes, e.text) for e in got.entries] == [
+        ("a", "claude:haiku", "cloud", None, "portão velho"), ("b", "claude:haiku", "cloud", "a", "portão novo")]
+    assert got.entries[0].sha256 == hashlib.sha256("portão velho".encode()).hexdigest()
+    assert got.omitted == {"unsigned": 1, "other_project": 1, "secret": 1}
+    assert got.used_chars == len((tmp_path / "p1" / "memories" / "MEMORY.md").read_text(encoding="utf-8"))
+
+
+def test_listing_an_empty_project_is_empty_and_a_missing_root_raises(tmp_path):
+    got = list_entries(tmp_path, KEY, "p1")
+    assert (got.entries, got.omitted, got.used_chars) == ((), {}, 0)
+    with pytest.raises(FileNotFoundError):
+        list_entries(tmp_path / "nope", KEY, "p1")

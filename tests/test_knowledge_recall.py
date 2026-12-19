@@ -173,3 +173,13 @@ def test_events_persist_across_instances(tmp_path):
     ask(recall(tmp_path, Source()))
     ask(recall(tmp_path, Source()))
     assert len(events(tmp_path)) == 2
+
+
+def test_the_event_says_which_turn_and_model_asked_when_the_caller_knows(tmp_path):
+    r = recall(tmp_path, Source(item("a", "x")))
+    ask(r)
+    ask(r, turn_id="t-1", provider="ollama", model="llama3.1:8b")
+    ask(r, turn_id="texto livre com espaço", provider=None, model=7)
+    first, second, third = events(tmp_path)
+    assert not {"turnId", "provider", "model"} & (first.keys() | third.keys())
+    assert (second["turnId"], second["provider"], second["model"]) == ("t-1", "ollama", "llama3.1:8b")
