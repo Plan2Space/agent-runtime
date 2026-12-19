@@ -167,6 +167,40 @@ def test_recipes_see_the_files_of_the_base_and_of_the_head(ws, monkeypatch):
     assert {"ok.py", "renamed.py"} <= seen[0]       # deleting a file in the PR cannot drop the step that covers it
 
 
+# ---- risk level (engineering-specs#154: nobody lowers it, so the gate states it)
+@pytest.mark.parametrize("path,risk", [("notes.md", "LOW"), ("ok.py", "MEDIUM"), ("conftest.py", "HIGH")])
+def test_published_status_states_the_risk_of_the_diff(ws, path, risk):
+    root, pr = ws
+    origin = root / "origin"
+    git(origin, "checkout", "-q", "main")
+    git(origin, "checkout", "-qb", "risk")
+    with (origin / path).open("a") as fh:
+        fh.write("# x\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-qm", "risk")
+    rep = lg.run_gate({**pr, "sha": git(origin, "rev-parse", "risk")}, root)
+    assert rep["risk"] == risk and rep["risk_reasons"] is not None
+    ai = {"status": "SKIPPED_OFFLINE", "risks": [], "reason": "down"}
+    assert f"risco {risk}" in lg.commit_status(rep, ai)["description"]
+    lg.write_reports(rep, ai)
+    assert f"- risco: {risk}" in (Path(rep["dir"]) / "report.md").read_text("utf-8")
+
+
+def test_a_removed_assert_in_a_test_file_is_reported_high(ws):
+    root, pr = ws
+    origin = root / "origin"
+    git(origin, "checkout", "-q", "main")
+    (origin / "tests").mkdir()
+    (origin / "tests" / "test_a.py").write_text("def test_a():\n    assert 1\n    assert 2\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-qm", "test")
+    git(origin, "checkout", "-qb", "weaker")
+    (origin / "tests" / "test_a.py").write_text("def test_a():\n    assert 1\n")
+    git(origin, "commit", "-qam", "weaker")
+    rep = lg.run_gate({**pr, "sha": git(origin, "rev-parse", "weaker")}, root)
+    assert rep["risk"] == "HIGH" and any("weakens tests" in r for r in rep["risk_reasons"])
+
+
 # ---- local model
 def ask(answer, results=("PASS",), diff="+x", tokens=100, tags=lambda: ["qwen3:14b"]):
     def post(url, body, timeout):

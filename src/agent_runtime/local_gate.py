@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .approval import classify_risk
+
 CONTEXT = "p2s/local-gate"
 MODEL = "qwen3:14b"
 OLLAMA = "http://127.0.0.1:11434"
@@ -268,6 +270,21 @@ def _git(cwd: Path, *a: str, env: dict[str, str] | None = None, check: bool = Tr
                           errors="replace").stdout
 
 
+def pr_risk(wt: Path, base_ref: str, repo: str, env: dict[str, str]) -> tuple[str, list[str]]:
+    """Risk of the diff by the runtime classifier. Labels are not read, so the level can only be the files' one;
+    renames count as removed + added, which never lowers it."""
+    rng = f"{base_ref}...HEAD"
+    changes: dict[str, dict[str, Any]] = {}
+    status = {"A": "added", "D": "removed"}
+    for line in _git(wt, "-c", "core.quotepath=off", "diff", "--name-status", "--no-renames", rng,
+                     env=env).splitlines():
+        code, path = line.split("\t", 1)
+        patch = _git(wt, "diff", "--no-renames", "--no-ext-diff", rng, "--", path, env=env)
+        at = patch.find("\n@@")
+        changes[path] = {"status": status.get(code[0], "modified"), "patch": patch[at + 1:] if at >= 0 else None}
+    return classify_risk(list(changes), file_changes=changes, repo=repo)
+
+
 def clone_dir(root: Path, name: str) -> Path:
     """The repo's clone: <root>/apps/<name> (benchmark host layout) or <root>/<name> (clones side by side).
 
@@ -305,6 +322,7 @@ def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
         behind = int(_git(wt, "rev-list", "--count", f"HEAD..{base_ref}", env=env))
         diff = _git(wt, "diff", f"{base_ref}...HEAD", env=env)
         files = _git(wt, "diff", "--name-only", "--no-renames", f"{base_ref}...HEAD", env=env).splitlines()
+        risk, risk_reasons = pr_risk(wt, base_ref, pr["repo"], env)
         tree = frozenset(f for ref in (base_ref, "HEAD")
                          for f in _git(wt, "ls-tree", "-r", "--name-only", ref, env=env).splitlines())
         (out / "diff.patch").write_text(diff, encoding="utf-8")
@@ -340,7 +358,7 @@ def run_gate(pr: dict[str, Any], root: Path, tools: Path | None = None,
     v = verdict([*(s["result"] for s in steps), *(["INCOMPLETE"] if problems else [])])
     return {"schema": "p2s.local_gate/1", "repo": pr["repo"], "pr": pr["number"], "sha": sha, "base": pr["base"],
             "base_sha": base_sha, "behind_base": behind, "verdict": v, "steps": steps, "problems": problems,
-            "not_covered": NOT_COVERED.get(name, []), "changed_files": files, "started_at": stamp,
+            "not_covered": NOT_COVERED.get(name, []), "changed_files": files, "risk": risk, "risk_reasons": risk_reasons, "started_at": stamp,
             "duration_s": round(time.monotonic() - t0, 1), "dir": str(out)}
 
 
@@ -539,6 +557,7 @@ def write_reports(rep: dict, ai: dict) -> None:
     (out / "report.json").write_text(json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8")
     md = [f"# Gate local: {rep['verdict']}", "",
           f"- PR: {rep['repo']}#{rep['pr']}", f"- sha: `{rep['sha']}`",
+          f"- risco: {rep.get('risk', '?')} {'; '.join(rep.get('risk_reasons', []))}".rstrip(),
           f"- base: `{rep['base']}` `{rep['base_sha']}` (behind {rep['behind_base']})",
           f"- duração: {rep['duration_s']} s", "", "| passo | resultado | exit | contagens | s | log |",
           "|---|---|---|---|---|---|"]
@@ -561,7 +580,7 @@ def commit_status(rep: dict, ai: dict) -> dict[str, str]:
     behind = f", behind {rep['behind_base']}" if rep.get("behind_base") else ""
     return {"state": {"PASS": "success", "FAIL": "failure"}.get(rep["verdict"], "error"), "context": CONTEXT,
             "description": (f"{rep['verdict']} {ok}/{len(rep['steps'])} passos{behind}; "
-                            f"IA local {ai['status']}{risks}{extra}")[:140]}
+                            f"risco {rep.get('risk', '?')}; IA local {ai['status']}{risks}{extra}")[:140]}
 
 
 def gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
