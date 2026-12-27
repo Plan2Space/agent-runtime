@@ -1,9 +1,25 @@
-# agent-runtime — instruções para Claude Code
+# agent-runtime — instruções para agentes
 
-## Conhecimento de engenharia Plan2Space
+Runtime durável de agentes do Plan2Space (EventStore, outbox, workers, adapters de CLI, árbitro de GPU, `local_gate`). Visão geral em `README.md`.
 
-Consulte `Plan2Space/claude-engineering-skills` na release `v0.9.3`, commit `3f93ccb001d4609527587ddfa1a716ca5a09b38c`. O catálogo autoritativo é `catalog/skills.json`; use `skills/spec-author/SKILL.md` para escrever SPECs, `skills/spec-progress-keeper/SKILL.md` para acompanhar marcos e `skills/backlog-governance/SKILL.md` para triagem de Issues/Board. Registre a skill e esse SHA na evidência. A instalação automática por lockfile ainda é uma microtarefa do hub; não declare uma skill carregada sem verificá-la.
+## Comandos (venv do próprio checkout; ver `CONTRIBUTING.md`)
+```
+uv venv --seed .venv
+uv pip install --python .venv/Scripts/python.exe -e ".[dev]"     # Linux/macOS: .venv/bin/python
+.venv/Scripts/python.exe -m pytest tests -q -p no:cacheprovider
+```
+Uma suíte por vez (os testes de instalação levam uns 13 min). Em worktree, cada uma tem seu venv: um `-e` de outro checkout faz os testes exercitarem código velho.
 
-O contrato de ownership (`contracts/ownership.v1.md` no `claude-engineering-skills`, release `v0.9.3`) mantém skills reutilizáveis e contratos compartilhados no hub. SPECs, código, testes e contratos internos de execução do `agent-runtime` ficam neste repositório. Cite SPECs externas por commit imutável; não copie decisões normativas. Issues e [Project #1](https://github.com/orgs/Plan2Space/projects/1) guardam o estado operacional.
+## Regras
+- Não depende de `sketchup-mcp` (geometria) nem de `agent-bar` (UI).
+- Consumidores falam com o runtime por contratos versionados (`src/agent_runtime/contracts.py`, `docs/contracts/`).
+- Um único armazenamento autoritativo por fila.
+- Risco por arquivo está em `src/agent_runtime/approval.py`: contratos, EventStore, gates e permissões são HIGH.
+- Mudança que afrouxa proteção da GPU é tratada como HIGH.
+- Não altere permissões, proteção de branch ou política de aprovação sem autorização.
 
-Próximos passos: integrar descoberta/carregamento versionados em [agent-runtime#50](https://github.com/Plan2Space/agent-runtime/issues/50) depois dessa microtarefa do hub; então registrar rastreabilidade e reconciliar o Board em [agent-runtime#51](https://github.com/Plan2Space/agent-runtime/issues/51). Não altere permissões, proteção de branch ou políticas de aprovação sem autorização.
+## Validação e fluxo
+- GitHub Actions desligado: testes no SHA exato, `p2s/local-gate` (`scripts/local_gate.py`) e revisão independente antes do merge.
+- Branch curta a partir de `main` e PR. HIGH só com `APROVADO HIGH <sha40>` do dono.
+- SPECs em `Plan2Space/engineering-specs`, citadas por SHA.
+- Skills: `Plan2Space/claude-engineering-skills` `v0.9.3` (`3f93ccb001d4609527587ddfa1a716ca5a09b38c`); registre skill e SHA na evidência.
