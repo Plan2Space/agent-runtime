@@ -15,7 +15,7 @@ Uma suíte por vez (os testes de instalação levam uns 13 min). Em worktree, ca
 - Consumidores falam com o runtime por contratos versionados (`src/agent_runtime/contracts.py`, `docs/contracts/`).
 - Um único armazenamento autoritativo por fila.
 - Risco por arquivo está em `src/agent_runtime/approval.py`: contratos, EventStore, gates e permissões são HIGH.
-- Mudança que afrouxa proteção da GPU é tratada como HIGH.
+- GPU: segue a SPEC `P2S-GPU-RESOURCE-SAFETY-001` (engineering-specs); teste não carrega modelo.
 - Não altere permissões, proteção de branch ou política de aprovação sem autorização.
 
 ## Validação e fluxo
