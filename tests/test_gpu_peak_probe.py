@@ -148,6 +148,46 @@ def test_a_peak_probe_is_refused_when_something_else_is_already_in_vram(world):
     assert not adm.granted and REASON_MEMORY in adm.reasons and "idle" in adm.detail
 
 
+def test_a_busy_desktop_of_3400_mib_is_still_idle_enough_and_above_4096_is_not(world):
+    arb, src, _, _ = world
+    approve(arb, cooldown_s=0)
+    src.used = 4097.0
+    adm = probe(arb, vram=7000.0)
+    assert not adm.granted and REASON_MEMORY in adm.reasons and "4096 MiB (reserve + 2048)" in adm.detail
+    src.used = 3400.0
+    adm = probe(arb, vram=7000.0)
+    assert adm.granted, adm.detail
+
+
+def test_the_idle_slack_of_one_probe_can_be_raised_up_to_the_fixed_maximum(world):
+    arb, src, _, _ = world
+    approve(arb)
+    src.used = 5121.0
+    adm = probe(arb, vram=7000.0, idle_slack_mib=3072.0)
+    assert not adm.granted and "5120 MiB (reserve + 3072)" in adm.detail
+    src.used = 5120.0
+    adm = probe(arb, vram=7000.0, idle_slack_mib=3072)
+    assert adm.granted, adm.detail
+
+
+@pytest.mark.parametrize("bad", [-1.0, 3072.5, 1e9, float("nan"), float("inf"), True, "2048"])
+def test_an_idle_slack_outside_the_limits_is_rejected(world, bad):
+    arb, _, _, _ = world
+    approve(arb)
+    with pytest.raises(ValueError, match="idle_slack_mib"):
+        probe(arb, idle_slack_mib=bad)
+
+
+def test_the_idle_slack_only_applies_to_a_probe(world):
+    arb, _, _, _ = world
+    with pytest.raises(ValueError, match="peak probe"):
+        arb.request("x", "ollama-inference", 1000.0, 111, isolated_benchmark=True, idle_slack_mib=3000.0)
+
+
+def test_the_probe_key_id_does_not_change():
+    assert key().id() == "8c838414bb083702fd98ff464ad0154e14553bd4cd12708dc1cf379446d81fe9"
+
+
 def test_a_peak_probe_is_refused_when_the_gpu_is_busy(world):
     arb, src, _, _ = world
     approve(arb)

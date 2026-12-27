@@ -29,6 +29,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .gpu import GpuRefused, gpu_slot
+from .gpu.arbiter import PROBE_IDLE_SLACK_MAX_MIB, PROBE_IDLE_SLACK_MIB, check_idle_slack
 from .gpu.peak import BASE_SAMPLES, MAX_PROBE_S, MIN_LOAD_SAMPLES, RECOVERY_TOLERANCE_MIB, PeakMeter, ProbeKey, Verdict
 from .gpu.telemetry import NS_PER_S
 
@@ -168,12 +169,17 @@ def _preflight(*args) -> None:
 def run_probe(arbiter, source, ollama, key: ProbeKey, *, workload: dict, workload_bytes: bytes, ceiling_mib: float,
               server_log: Path, max_s: float = MAX_PROBE_S, driver_version: Callable[[], str] = nvidia_driver,
               clock_ns: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
-              run_id: str | None = None) -> dict:
+              run_id: str | None = None, idle_slack_mib: float | None = None) -> dict:
     out = {"status": "REFUSED", "key_id": key.id(), "model": key.model, "num_ctx": key.num_ctx}
     try:
+        if idle_slack_mib is not None:
+            try:
+                check_idle_slack(idle_slack_mib)
+            except ValueError as exc:
+                raise Refused(str(exc)) from exc
         _preflight(ollama, key, workload, workload_bytes, server_log, driver_version)
         with gpu_slot(arbiter, OWNER, f"peak-probe:{workload['name']}", ceiling_mib, peak_probe=key,
-                      heartbeat_s=arbiter.lease_seconds / 3) as slot:
+                      idle_slack_mib=idle_slack_mib, heartbeat_s=arbiter.lease_seconds / 3) as slot:
             if ollama.ps():                         # something may have loaded while the lease was being granted
                 raise Refused("a model was loaded while the lease was being granted: nothing was measured")
             offset = Path(server_log).stat().st_size
@@ -307,6 +313,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-log", type=Path,
                     default=Path(os.environ.get("LOCALAPPDATA", ".")) / "Ollama" / "server.log")
     ap.add_argument("--max-s", type=float, default=MAX_PROBE_S)
+    ap.add_argument("--idle-slack-mib", type=float,
+                    help=f"VRAM in use allowed above the reserve before the probe (default {PROBE_IDLE_SLACK_MIB:.0f}, "
+                         f"max {PROBE_IDLE_SLACK_MAX_MIB:.0f})")
     a = ap.parse_args(argv)
     try:
         ollama = Ollama(a.ollama)
@@ -328,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         from .gpu.nvml import NvmlSource
         out = run_probe(arbiter, NvmlSource(), ollama, key, workload=json.loads(raw), workload_bytes=raw,
                         ceiling_mib=a.ceiling_mib, server_log=a.server_log, max_s=a.max_s,
-                        run_id=f"probe-{int(time.time_ns() // NS_PER_S)}")
+                        run_id=f"probe-{int(time.time_ns() // NS_PER_S)}", idle_slack_mib=a.idle_slack_mib)
     except Refused as exc:
         out = {"status": "REFUSED", "detail": str(exc)}
     except Exception as exc:                                                   # noqa: BLE001 - never exit 1 by accident

@@ -95,13 +95,14 @@ class SlotHandle:
 @contextmanager
 def gpu_slot(arbiter: GpuArbiter, owner: str, workload: str, vram_mib: float, *, pid: int | None = None,
              peak_proven: bool = False, isolated_benchmark: bool = False, peak_probe: ProbeKey | EngineKey | None = None,
-             proof: ProbeKey | EngineKey | None = None,
+             proof: ProbeKey | EngineKey | None = None, idle_slack_mib: float | None = None,
              heartbeat_s: float = 10.0) -> Iterator[SlotHandle]:
     if heartbeat_s <= 0 or heartbeat_s * 3 > arbiter.lease_seconds * (1 + 1e-9):
         raise ValueError("heartbeat_s must be positive and at most a third of the lease")
     # peak_probe goes to request() only when there is a probe: an arbiter whose request() predates it (a duck-typed
     # fake) still serves ordinary slots, and with a probe present a request() that does not take it raises TypeError
-    probe = {k: v for k, v in (("peak_probe", peak_probe), ("proof", proof)) if v is not None}
+    probe = {k: v for k, v in
+             (("peak_probe", peak_probe), ("proof", proof), ("idle_slack_mib", idle_slack_mib)) if v is not None}
     admission = arbiter.request(owner, workload, vram_mib, pid or os.getpid(), peak_proven=peak_proven,
                                 isolated_benchmark=isolated_benchmark, **probe)
     if not admission.granted:
