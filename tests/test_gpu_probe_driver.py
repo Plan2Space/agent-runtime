@@ -223,6 +223,37 @@ def test_an_interrupted_probe_still_unloads(world):
     assert [n for n, _ in ollama.calls][-2:] == ["cancel", "unload"] and not ollama.loaded
 
 
+def test_the_idle_slack_reaches_the_arbiter_and_is_kept_with_the_record(world):
+    arb, src, _, log = world
+    approve(arb)
+    ollama = Ollama(src, log)
+    out = run(world, ollama, idle_slack_mib=3000.0)
+    assert out["verdict"] == "PROVEN", out
+    assert [r["idle_slack_mib"] for r in arb.peak_records(key())] == [3000.0]
+
+
+def test_an_idle_slack_above_the_maximum_is_refused_and_loads_nothing(world):
+    arb, src, _, log = world
+    approve(arb)
+    ollama = Ollama(src, log)
+    out = run(world, ollama, idle_slack_mib=4000.0)
+    assert out["status"] == "REFUSED" and "3072" in out["detail"] and ollama.calls == []
+
+
+def test_the_cli_takes_the_idle_slack(tmp_path, capsys, monkeypatch):
+    seen = {}
+    keys = tmp_path / "keys.json"
+    (tmp_path / "w.json").write_bytes(BYTES)
+    keys.write_text(json.dumps({"keys": [{"key_id": key().id(), "workload": "conversa", "key": dataclasses.asdict(key())}],
+                                "workloads": {"conversa": {"file": "w.json"}}}), encoding="utf-8")
+    monkeypatch.setattr("agent_runtime.local_gate.open_arbiter", lambda db: (object(), ""))
+    monkeypatch.setattr("agent_runtime.gpu.nvml.NvmlSource", object)
+    monkeypatch.setattr(gpu_probe, "run_probe", lambda *a, **kw: seen.update(kw) or {"status": "REFUSED"})
+    gpu_probe.main(["--keys", str(keys), "--key-id", key().id(), "--ceiling-mib", "9000", "--gpu-arbiter-db", "x",
+                    "--idle-slack-mib", "3000"])
+    assert seen["idle_slack_mib"] == 3000.0
+
+
 def test_the_driver_cannot_approve_a_probe():
     src = open(gpu_probe.__file__, encoding="utf-8").read()
     assert "approve_probe(" not in src and "peak_proven" not in src
