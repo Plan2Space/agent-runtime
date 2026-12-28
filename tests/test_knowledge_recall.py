@@ -126,7 +126,7 @@ def test_local_only_profile_blocks_every_cloud_target_without_reading(tmp_path, 
     "https://api.telegram.org/bot123456789:abcdefghijklmnopqrstuvwxyz/getMe", "my password is hunter2222",
     "sshpass -p s3nha ssh x", "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "https://discord.com/api/webhooks/123456789/abcdefghijklmnopqrstuvwx",
-    "https://hooks.slack.com/services/T000/B000/abcdefgh", "Account" + "Key=abcdefgh1234", "Cookie: session=abcdefgh1234"])
+    "https://hooks.slack.com/services/T000/B000/abcdefgh", "AccountKey=" + "abcd" + "efgh1234", "Cookie: session=abcdefgh1234"])
 def test_an_item_that_looks_like_a_secret_is_omitted_whole(tmp_path, text):
     r = port(tmp_path, record("s", f"portão: {text}"))
     assert (ask(r).items, ask(r).omitted) == ((), {"secret": 1})
