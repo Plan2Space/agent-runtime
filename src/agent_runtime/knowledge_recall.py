@@ -159,6 +159,8 @@ class Recall:
             outcome = "local_only"                                  # nem chega a ler
         else:
             outcome, records, failed = self._load(Scope(conversation_id, project_id))
+            if cloud and _marked_local_only(records, conversation_id):
+                outcome, records = "local_only", ()
         omitted: dict[str, int] = {}
         items: list[Item] = []
         try:
@@ -206,6 +208,8 @@ class Recall:
             refusal = "local_only"
         else:
             outcome, records, failed = self._load(Scope(conversation_id, project_id))
+            if cloud and _marked_local_only(records, conversation_id):
+                refusal, records = "local_only", ()
         items: tuple[Item, ...] = ()
         try:
             record = next((r for r in records if r.record_id == record_id), None)
@@ -306,6 +310,11 @@ def _bounded(budget: object) -> int:
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _marked_local_only(records: Sequence[Record], conversation_id: str) -> bool:
+    """Conversa marcada LOCAL_ONLY nao pede nada para a nuvem, nem conteudo de outra conversa (SEC-01)."""
+    return any(r.local_only and r.conversation_id == conversation_id for r in records)
 
 
 def _visible(record: Record, conversation_id: str, project_id: str | None) -> bool:

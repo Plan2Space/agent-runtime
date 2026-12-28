@@ -101,9 +101,12 @@ def test_local_leaves_only_as_a_local_model_answer_of_the_same_conversation(tmp_
 
 def test_local_only_never_leaves(tmp_path):
     r = port(tmp_path, record("r", "portão", conversation_id="c1", local_only=True, local_model_answer=True))
-    assert ask(r, allow_local_to_cloud=True).omitted == {"local_only": 1}
+    got = ask(r, allow_local_to_cloud=True)
+    assert (got.outcome, got.items) == ("local_only", ())                  # a propria conversa marcada: nada sai
     assert open_(r, "r", allow_local_to_cloud=True).outcome == "not_found"
     assert ids(ask(r, target_locality="local")) == ["r"]
+    other = port(tmp_path, record("alheia", "port\u00e3o", conversation_id="c2", local_only=True))
+    assert (ask(other).items, ask(other).omitted) == ((), {"local_only": 1})
 
 
 @pytest.mark.parametrize("profile", [lambda: True, lambda: 1 / 0])

@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
-from .knowledge_recall import Record, Scope
+from .knowledge_recall import Record, Scope, looks_secret
 
 READER_VERSION = 1                               # versao do arquivo de conversa que este leitor entende
 _FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")   # o mesmo do `conversation-store.js`
@@ -23,6 +23,7 @@ _TERMINAL = frozenset({"done", "error", "cancelled"})
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}")
 MAX_FILE_BYTES = 20_000_000
 MAX_TITLE = 120
+NEUTRAL_TITLE = "Conversa"
 
 
 def _json(path: Path) -> object:
@@ -63,7 +64,7 @@ class Projects:
 
     def local_only_profile(self) -> bool:
         policy = _optional(self._preferences).get("modelPolicy")
-        return isinstance(policy, dict) and policy.get("profile") == "LOCAL_ONLY"
+        return isinstance(policy, dict) and policy.get("profile") in ("LOCAL_ONLY", "TEST")
 
     def profiles(self) -> dict[str, str]:
         stored = _optional(self._preferences).get("projectProfiles")
@@ -109,6 +110,21 @@ def _title(text: object) -> str:
     return " ".join(str(text or "").split())[:MAX_TITLE]
 
 
+def _shared_title(stored: object, messages: list[dict]) -> str:
+    """O titulo vai junto de TODO registro da conversa e o app o tira da primeira mensagem: so vale quando essa mensagem
+    pode sair (nuvem) e nao tem segredo no texto INTEIRO (um token cortado deixa de ser reconhecido)."""
+    at = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+    if at is None:
+        return NEUTRAL_TITLE
+    answer = messages[at + 1] if at + 1 < len(messages) else {}
+    routing = answer.get("routing")
+    first = str(messages[at].get("text") or "")
+    if not (isinstance(routing, dict) and routing.get("locality") == "cloud") or looks_secret(first) \
+            or looks_secret(str(stored or "")):
+        return NEUTRAL_TITLE
+    return _title(stored or first) or NEUTRAL_TITLE
+
+
 class Conversations:
     """`<dados>/conversations/<id>.json`. So texto de mensagem: ferramenta, pensamento e anexo nao entram."""
     name = "conversations"
@@ -146,8 +162,7 @@ class Conversations:
         share = value.get("contextShare")
         local_only = isinstance(share, dict) and share.get("localOnly") is True
         messages = [m for m in value["messages"] if isinstance(m, dict)]
-        first = next((m.get("text") for m in messages if m.get("role") == "user"), "")
-        title = _title(value.get("title") or first)
+        title = _shared_title(value.get("title"), messages)
         common = {"source": "conversation", "title": title, "project_id": project, "conversation_id": cid,
                   "local_only": local_only}
         for index, message in enumerate(messages):

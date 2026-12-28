@@ -63,8 +63,10 @@ e `enabled` são o interruptor (A-06): desligado não lê nem grava evento.
 - **Projeto:** `projectProfileId` só enquanto a pasta da conversa for a do perfil; senão `ws-` + 32 hex do SHA-256 da
   pasta absoluta (minúsculas no Windows); sem pasta, só a própria conversa. Apelidos e execuções: a raiz do motor
   (`bridge.json`). SPECs: `knowledge_products.json`.
-- **`LOCAL_ONLY`:** conversa marcada `contextShare.localOnly`, ou o perfil de modelos `LOCAL_ONLY` do app (lido de
-  `preferences.json` a cada chamada; ilegível conta como `LOCAL_ONLY`). Nenhuma autorização libera.
+- **`LOCAL_ONLY`:** conversa marcada `contextShare.localOnly`, ou o perfil de modelos `LOCAL_ONLY` ou `TEST` do app (lido de
+  `preferences.json` a cada chamada; ilegível conta como `LOCAL_ONLY`). Nenhuma autorização libera. Conversa marcada também não
+  recebe conteúdo de outras com destino nuvem.
+- **Título:** o da conversa só sai quando a primeira mensagem dela é de nuvem e sem segredo; senão `Conversa`.
 - **`local`:** resposta de modelo local e tudo sem `routing.locality: cloud`. `allowLocalToCloud` libera só respostas de
   modelo local da própria conversa. A pergunta do usuário herda a localidade da resposta do mesmo turno.
 - **Segredo** reconhecido (no texto inteiro ou no título) omite o item inteiro. Cobre formatos conhecidos, não é barreira

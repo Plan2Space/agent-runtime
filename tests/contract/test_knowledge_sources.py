@@ -165,6 +165,34 @@ def test_specs_come_from_the_ref_for_the_mapped_product_only(world):
     assert opened.items[0].sha256 == hashlib.sha256(specs[0].text.encode()).hexdigest()
 
 
+@pytest.mark.parametrize(("first", "locality"), [
+    ("assunto reservado, resuma o portao", "local"),
+    ("guarde esta chave " + "ghp_" + "Ab1" * 12, "cloud")])
+def test_a_title_never_carries_a_local_or_secret_first_message(world, first, locality):
+    _, host, data, work, _engine = world
+    conversation(data, "c-titulo", turn("t8", first, "certo", locality) + turn("t9", "port\u00e3o novo?", "port\u00e3o novo"),
+                 str(work), "meu-app")
+    stored = data / "conversations" / "c-titulo.json"
+    value = json.loads(stored.read_text(encoding="utf-8"))
+    value["title"] = first[:39]
+    write(stored, value)
+    got = [i for i in ask(host).items if i.record_id.startswith("conv:c-titulo:t9")]
+    assert got and {i.title for i in got} == {"Conversa"}
+
+
+def test_a_local_only_conversation_receives_nothing_for_the_cloud_and_test_profile_is_local(world):
+    _, host, data, work, _engine = world
+    conversation(data, "c-atual", turn("t1", "oi", "oi"), str(work), "meu-app",
+                 share={"mode": "isolated", "localOnly": True})
+    assert (ask(host).outcome, ask(host).items) == ("local_only", ())
+    assert ask(host, targetLocality="local").items
+    conversation(data, "c-atual", [], str(work), "meu-app")
+    stored = json.loads((data / "preferences.json").read_text(encoding="utf-8"))
+    stored["modelPolicy"] = {"profile": "TEST"}
+    write(data / "preferences.json", stored)
+    assert ask(host).outcome == "local_only"
+
+
 def test_sources_are_never_written(world):
     _, host, data, *_ = world
     before = {p: p.read_bytes() for p in data.rglob("*") if p.is_file()}
