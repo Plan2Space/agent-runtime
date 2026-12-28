@@ -40,7 +40,8 @@ def build(host: dict) -> Recall:
         raise ValueError("listas invalidas")  # noqa: TRY004 - um erro so para a CLI
     data = Path(host["dataDir"])
     projects = Projects(data, host.get("links"))
-    sources = [Conversations(data, projects), PlantNotes(data, projects)]
+    conversations = Conversations(data, projects)
+    sources = [conversations, PlantNotes(data, projects)]
     if host.get("specs"):
         specs = host["specs"]
         sources.append(GitSpecs(specs["repo"], projects, ref=specs.get("ref", "origin/develop"),
@@ -49,7 +50,8 @@ def build(host: dict) -> Recall:
         sources.append(RunCatalog(host["galleryRoot"], data, projects))
     return Recall(sources, Path(host["events"]), enabled=host.get("enabled", True) is True,
                   disabled_conversations=host.get("disabledConversations", []),
-                  cloud_projects=host.get("cloudProjects", []), local_only_profile=projects.local_only_profile)
+                  cloud_projects=host.get("cloudProjects", []), local_only_profile=projects.local_only_profile,
+                  local_only_conversation=conversations.marked_local_only)
 
 
 def call(recall: Recall, op: str, request: dict) -> Result:

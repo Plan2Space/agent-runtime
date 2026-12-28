@@ -193,6 +193,14 @@ def test_a_local_only_conversation_receives_nothing_for_the_cloud_and_test_profi
     assert ask(host).outcome == "local_only"
 
 
+def test_an_empty_or_damaged_marked_conversation_asks_nothing_of_the_cloud(world):
+    _, host, data, work, _engine = world
+    conversation(data, "c-atual", [], str(work), "meu-app", share={"mode": "isolated", "localOnly": True})
+    assert (ask(host).outcome, ask(host).items) == ("local_only", ())
+    (data / "conversations" / "c-atual.json").write_text("{", encoding="utf-8")
+    assert ask(host).outcome == "local_only"
+
+
 def test_sources_are_never_written(world):
     _, host, data, *_ = world
     before = {p: p.read_bytes() for p in data.rglob("*") if p.is_file()}

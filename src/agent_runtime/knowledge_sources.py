@@ -154,6 +154,13 @@ class Conversations:
             raise ValueError("nenhuma conversa legivel")
         return found
 
+    def marked_local_only(self, conversation_id: str) -> bool:
+        """A marca vem do arquivo, mesmo sem nenhuma troca concluida. Ainda nao gravada: nao; ilegivel: levanta."""
+        if not _FILE_ID.fullmatch(conversation_id):
+            return False
+        share = _optional(self._folder / f"{conversation_id}.json").get("contextShare")
+        return isinstance(share, dict) and share.get("localOnly") is True
+
     def _read(self, value: dict, scope: Scope, profiles: Mapping[str, str]) -> Iterable[Record]:
         cid = value["id"]
         project = self._projects.of_conversation(value.get("workspace"), value.get("projectProfileId"), profiles)

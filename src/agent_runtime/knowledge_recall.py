@@ -136,11 +136,13 @@ class Result:
 class Recall:
     def __init__(self, sources: Sequence[Source], events: Path, *, enabled: bool = True,
                  disabled_conversations: Iterable[str] = (), cloud_projects: Iterable[str] = (),
-                 local_only_profile: Callable[[], bool] = lambda: False, timeout_s: float = 5.0,
+                 local_only_profile: Callable[[], bool] = lambda: False,
+                 local_only_conversation: Callable[[str], bool] = lambda _: False, timeout_s: float = 5.0,
                  clock: Callable[[], float] = time.time):
         self._sources, self._events, self._enabled = tuple(sources), Path(events), enabled
         self._off, self._cloud = frozenset(disabled_conversations), frozenset(cloud_projects)
         self._local_only_profile, self._timeout_s, self._clock = local_only_profile, timeout_s, clock
+        self._local_only_conversation = local_only_conversation
         self._lock = threading.Lock()
         self._hung: set[threading.Thread] = set()
 
@@ -155,7 +157,7 @@ class Recall:
         budget = _bounded(budget_chars)
         cloud = target_locality != "local"
         outcome, records, failed = "ok", (), ()
-        if cloud and self._profile_is_local_only():
+        if cloud and self._stays_local(conversation_id):
             outcome = "local_only"                                  # nem chega a ler
         else:
             outcome, records, failed = self._load(Scope(conversation_id, project_id))
@@ -204,7 +206,7 @@ class Recall:
         budget = _bounded(budget_chars)
         cloud = target_locality != "local"
         refusal, outcome, records, failed = "not_found", "ok", (), ()
-        if cloud and self._profile_is_local_only():
+        if cloud and self._stays_local(conversation_id):
             refusal = "local_only"
         else:
             outcome, records, failed = self._load(Scope(conversation_id, project_id))
@@ -253,9 +255,9 @@ class Recall:
             return "secret"
         return None if _ID.fullmatch(record.record_id) else "malformed"
 
-    def _profile_is_local_only(self) -> bool:
+    def _stays_local(self, conversation_id: str) -> bool:
         try:
-            return bool(self._local_only_profile())
+            return bool(self._local_only_profile() or self._local_only_conversation(conversation_id))
         except Exception:  # noqa: BLE001 - na duvida, nada sai
             return True
 
