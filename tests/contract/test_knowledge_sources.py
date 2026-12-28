@@ -84,7 +84,7 @@ def test_linked_folders_share_a_project(world):
 
 
 def test_local_marks_local_only_and_running_turns(world):
-    _, host, data, work, _ = world
+    _, host, data, work, _engine = world
     conversation(data, "c-local", turn("t4", "portão local?", "portão do modelo local", "local", provider="ollama")
                  + turn("t5", "portão sem marca?", "portão sem marca", None), str(work), "meu-app")
     conversation(data, "c-so-local", turn("t6", "portão secreto?", "portão só aqui"), str(work), "meu-app",
@@ -99,7 +99,7 @@ def test_local_marks_local_only_and_running_turns(world):
 
 
 def test_the_app_local_only_profile_keeps_everything_on_the_machine(world):
-    _, host, data, work, _ = world
+    _, host, data, _work, _engine = world
     stored = json.loads((data / "preferences.json").read_text(encoding="utf-8"))
     stored["modelPolicy"] = {"profile": "LOCAL_ONLY"}
     write(data / "preferences.json", stored)
@@ -110,7 +110,7 @@ def test_the_app_local_only_profile_keeps_everything_on_the_machine(world):
 
 
 def test_an_unknown_or_damaged_file_is_skipped_and_left_alone(world):
-    _, host, data, work, _ = world
+    _, host, data, _work, _engine = world
     folder = data / "conversations"
     (folder / "ruim.json").write_text("{", encoding="utf-8")
     write(folder / "futura.json", {"version": 2, "id": "futura", "messages": []})
@@ -144,7 +144,7 @@ def test_notes_and_runs_belong_to_the_engine_project(world):
 
 
 def test_specs_come_from_the_ref_for_the_mapped_product_only(world):
-    tmp, host, _, work, _ = world
+    tmp, host, _data, work, _engine = world
     repo = tmp / "specs"
     (repo / "produto").mkdir(parents=True)
     (repo / "alheio").mkdir()
@@ -179,7 +179,7 @@ def test_command_line_speaks_the_contract(world):
 
     def run(request):
         return subprocess.run([sys.executable, "-m", "agent_runtime.knowledge_cli", "recall", "--config",
-                               str(tmp / "host.json")], input=json.dumps(request).encode(), capture_output=True, env=env)
+                               str(tmp / "host.json")], check=False, input=json.dumps(request).encode(), capture_output=True, env=env)
 
     request = {"conversationId": "c-atual", "projectId": "meu-app", "query": "portão", "budgetChars": 5000,
                "targetLocality": "cloud", "allowLocalToCloud": False}

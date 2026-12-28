@@ -14,7 +14,14 @@ import sys
 from pathlib import Path
 
 from .knowledge_recall import Recall, Result
-from .knowledge_sources import DEFAULT_PRODUCTS, Conversations, GitSpecs, PlantNotes, Projects, RunCatalog
+from .knowledge_sources import (
+    DEFAULT_PRODUCTS,
+    Conversations,
+    GitSpecs,
+    PlantNotes,
+    Projects,
+    RunCatalog,
+)
 
 _HOST = {"dataDir", "events", "enabled", "disabledConversations", "cloudProjects", "links", "specs", "galleryRoot"}
 _COMMON = {"conversationId": "conversation_id", "projectId": "project_id", "query": "query",
@@ -30,7 +37,7 @@ def build(host: dict) -> Recall:
     if unknown:
         raise ValueError(f"configuracao desconhecida: {sorted(unknown)}")
     if not (isinstance(host.get("cloudProjects", []), list) and isinstance(host.get("disabledConversations", []), list)):
-        raise ValueError("listas invalidas")
+        raise ValueError("listas invalidas")  # noqa: TRY004 - um erro so para a CLI
     data = Path(host["dataDir"])
     projects = Projects(data, host.get("links"))
     sources = [Conversations(data, projects), PlantNotes(data, projects)]
@@ -51,7 +58,7 @@ def call(recall: Recall, op: str, request: dict) -> Result:
         raise ValueError("pedido fora do contrato")
     if not isinstance(request["conversationId"], str) or not isinstance(request["projectId"], (str, type(None))) \
             or not isinstance(request.get("allowLocalToCloud", False), bool):
-        raise ValueError("pedido fora do contrato")
+        raise ValueError("pedido fora do contrato")  # noqa: TRY004
     return getattr(recall, op)(**{fields[name]: value for name, value in request.items()})
 
 

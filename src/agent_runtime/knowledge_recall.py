@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,9 +47,12 @@ MAX_QUERY_CHARS = 2_000
 MAX_BUDGET_CHARS = 200_000
 
 _WORD = re.compile(r"[^\W_]{2,}")
-_STOPWORDS = frozenset(("que qual quais como para por com uma uns umas dos das nos nas aos esta este essa esse isso isto "
-                        "sao ser tem mas sobre quando onde de da do em no na os as um se ou ao eu "
-                        "the and for with what which this that are was of to in on is it").split())
+_STOPWORDS = frozenset({
+    "que", "qual", "quais", "como", "para", "por", "com", "uma", "uns", "umas", "dos", "das",
+    "nos", "nas", "aos", "esta", "este", "essa", "esse", "isso", "isto", "sao", "ser", "tem",
+    "mas", "sobre", "quando", "onde", "de", "da", "do", "em", "no", "na", "os", "as",
+    "um", "se", "ou", "ao", "eu", "the", "and", "for", "with", "what", "which", "this",
+    "that", "are", "was", "of", "to", "in", "on", "is", "it"})
 
 
 def looks_secret(value: str) -> bool:
@@ -158,23 +163,22 @@ class Recall:
         items: list[Item] = []
         try:
             wanted = words(query)
-            matched = []
+            visible = []
             for record in records:
                 if not _visible(record, conversation_id, project_id):
                     continue                                        # o projeto vem antes de qualquer leitura do texto
                 if len(record.text) > MAX_RECORD_CHARS:
                     omitted["too_large"] = omitted.get("too_large", 0) + 1
                     continue
-                score = len(wanted & words(f"{record.title}\n{record.text}"))
-                if score:
-                    matched.append((score, record.at, record))
-            matched.sort(key=lambda m: m[:2], reverse=True)
+                visible.append(record)
             used = 0
-            for _, _, record in matched:
-                reason = self._forbidden(record, conversation_id, project_id, cloud, allow_local_to_cloud)
+            for record in _ranked(visible, wanted):
+                reason = self._forbidden(record, conversation_id, project_id, cloud, allow_local_to_cloud,
+                                         scan=False)
                 room = min(MAX_EXCERPT_CHARS, budget - used)
                 if reason is None and (len(items) >= MAX_ITEMS or room < min(MIN_EXCERPT_CHARS, len(record.text))):
                     reason = "budget"
+                reason = reason or self._forbidden(record, conversation_id, project_id, cloud, allow_local_to_cloud)
                 if reason:
                     omitted[reason] = omitted.get(reason, 0) + 1
                     continue
@@ -228,7 +232,8 @@ class Recall:
                             query, started, local_model, device, extra)
 
     def _forbidden(self, record: Record, conversation_id: str, project_id: str | None, cloud: bool,
-                   allow_local_to_cloud: bool) -> str | None:
+                   allow_local_to_cloud: bool, *, scan: bool = True) -> str | None:
+        """`scan=False`: so as regras baratas; a busca de segredo fica para o que vai mesmo ser entregue."""
         if cloud:
             own = record.conversation_id == conversation_id
             if record.local_only:
@@ -238,6 +243,8 @@ class Recall:
                 return "local"
             if not own and project_id not in self._cloud:
                 return "no_cloud_authorization"
+        if not scan:
+            return None
         if any(looks_secret(v) for v in (record.text, record.title, record.source, record.author, record.record_id)):
             return "secret"
         return None if _ID.fullmatch(record.record_id) else "malformed"
@@ -305,6 +312,23 @@ def _visible(record: Record, conversation_id: str, project_id: str | None) -> bo
     if record.conversation_id is not None and record.conversation_id == conversation_id:
         return True
     return project_id is not None and record.project_id == project_id
+
+
+def _ranked(records: list[Record], wanted: set[str]) -> list[Record]:
+    """Busca por palavras: a rara pesa mais que a comum, o titulo conta de novo e registro longo nao ganha por tamanho.
+    Empate: o mais novo."""
+    found = [(record, words(record.title), words(record.text)) for record in records]
+    seen = Counter(word for _, title, body in found for word in wanted & (title | body))
+    average = sum(len(body) for _, _, body in found) / len(found) if found else 0
+    scored = []
+    for record, title, body in found:
+        weight = {word: math.log(1 + len(found) / seen[word]) for word in wanted & (title | body)}
+        if weight:
+            length = 0.5 + 0.5 * len(body) / (average or 1)
+            score = sum(weight.values()) / length + sum(weight[w] for w in wanted & title)
+            scored.append((score, record.at, record))
+    scored.sort(key=lambda s: s[:2], reverse=True)
+    return [record for _, _, record in scored]
 
 
 def _window(text: str, wanted: set[str], room: int) -> int:

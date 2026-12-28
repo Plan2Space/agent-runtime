@@ -38,7 +38,7 @@ def _optional(path: Path) -> dict:
     except FileNotFoundError:
         return {}
     if not isinstance(value, dict):
-        raise ValueError(f"formato desconhecido: {path.name}")
+        raise ValueError(f"formato desconhecido: {path.name}")  # noqa: TRY004
     return value
 
 
@@ -99,7 +99,7 @@ def _ms(value: object) -> int:
         return int(value)
     if isinstance(value, str):
         try:
-            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+            return int(datetime.fromisoformat(value).timestamp() * 1000)
         except ValueError:
             return 0
     return 0

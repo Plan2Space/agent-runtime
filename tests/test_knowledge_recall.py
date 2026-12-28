@@ -116,17 +116,17 @@ def test_local_only_profile_blocks_every_cloud_target_without_reading(tmp_path, 
 
 
 @pytest.mark.parametrize("text", [
-    "use OPENAI_API_KEY=abcd1234efgh no teste", "postgres://admin:S3nhaForte99@db:5432/x", "senha=Sup3rS3gredo!",
-    "Authorization: Bearer abcdefghijklmnop", "xoxb-1234567890-abcdef", "AIza" + "a" * 35, "sk_live_abcdefgh123456",
-    "ASIAABCDEFGHIJKLMNOP", "--password hunter2222", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "A password: `Zx81 tail99`",
-    "password=abc,SECRETTAIL99", 'password="abc\\"defTAIL"', "glpat-abcdefghij1234567890",
+    "use OPENAI_API_KEY=" + "abcd1234efgh no teste", "postgres://admin:S3nhaForte99@db:5432/x", "senha=Sup3rS3gredo!",
+    "Authorization: Bearer abcdefghijklmnop", "xoxb-1234567890-abcdef", "AIza" + "a" * 35, "sk_live_" + "abcdefgh123456",
+    "ASIA" + "ABCDEFGHIJKLMNOP", "--password hunter2222", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "A password: `Zx81 tail99`",
+    "password=abc,SECRETTAIL99", 'password="abc\\"defTAIL"', "glpat-" + "abcdefghij1234567890",
     "https://abcdefghij1234567890@github.com/x", "curl -u admin:s3nha123", "a senha é Zx81tail", "a senha e Zx81tail",
     "a senha e\u0301 Zx81tail", "a senha ficou Zx81tail", "the password's Zx81tail", "SSHPASS=s3nha sshpass -e ssh x",
     "https://ptb.discord.com/api/v10/webhooks/123456789/abcdefghijklmnopqrstuvwx",
     "https://api.telegram.org/bot123456789:abcdefghijklmnopqrstuvwxyz/getMe", "my password is hunter2222",
     "sshpass -p s3nha ssh x", "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "https://discord.com/api/webhooks/123456789/abcdefghijklmnopqrstuvwx",
-    "https://hooks.slack.com/services/T000/B000/abcdefgh", "AccountKey=abcdefgh1234", "Cookie: session=abcdefgh1234"])
+    "https://hooks.slack.com/services/T000/B000/abcdefgh", "Account" + "Key=abcdefgh1234", "Cookie: session=abcdefgh1234"])
 def test_an_item_that_looks_like_a_secret_is_omitted_whole(tmp_path, text):
     r = port(tmp_path, record("s", f"portão: {text}"))
     assert (ask(r).items, ask(r).omitted) == ((), {"secret": 1})
@@ -194,3 +194,10 @@ def test_parallel_recalls_are_all_recorded(tmp_path):
     for thread in threads:
         thread.join()
     assert outcomes == ["ok"] * 4 and len(events(tmp_path)) == 4
+
+
+def test_a_rare_word_and_a_short_record_outrank_a_long_one_full_of_common_words(tmp_path):
+    common = "render da suite " + " ".join(f"palavra{n}" for n in range(300))
+    r = port(tmp_path, record("longo", common, at=3), record("outro", "render da suite", at=2),
+             record("certo", "Clara é o render aprovado", at=1))
+    assert ids(ask(r, query="render Clara", budget_chars=len("Clara é o render aprovado"))) == ["certo"]
