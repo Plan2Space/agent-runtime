@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "products": {
+    "agent-bar-next": ["E:\\Claude\\apps\\agent-bar-next"],
+    "agent-bar": ["E:\\Claude\\apps\\agent-bar"],
+    "sketchup-mcp": ["E:\\Claude\\apps\\sketchup-mcp", "E:\\Claude\\apps\\sketchup-mcp-next"],
+    "plan2space": ["E:\\Claude\\apps\\sketchup-mcp-next", "E:\\Claude\\apps\\agent-runtime", "E:\\Claude\\apps\\engineering-specs"]
+  }
+}

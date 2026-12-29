@@ -1,0 +1,7 @@
+# Segredos SINTETICOS das fixtures de tests/test_knowledge_recall.py no commit 7bbf307 (montados em partes depois).
+7bbf307aad89ce37d8594782c24d368cdbc67343:tests/test_knowledge_recall.py:gitlab-pat:122
+7bbf307aad89ce37d8594782c24d368cdbc67343:tests/test_knowledge_recall.py:aws-access-token:121
+7bbf307aad89ce37d8594782c24d368cdbc67343:tests/test_knowledge_recall.py:generic-api-key:119
+7bbf307aad89ce37d8594782c24d368cdbc67343:tests/test_knowledge_recall.py:generic-api-key:129
+7bbf307aad89ce37d8594782c24d368cdbc67343:tests/test_knowledge_recall.py:stripe-access-token:120
+946ad8b915c399074ccecfa21958a61702e1bc89:tests/test_knowledge_recall.py:generic-api-key:129
