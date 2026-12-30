@@ -28,7 +28,7 @@ BUSY_MS = 1000
 MAX_INPUT = 4_000_000
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}\Z")
 _STATE = {"SessionStart": "IDLE", "UserPromptSubmit": "RUNNING", "PostToolUse": "RUNNING", "Stop": "IDLE",
-          "SessionEnd": "IDLE", "StopFailure": "FAILED"}
+          "Interrupt": "IDLE", "PermissionRequest": "WAITING_DEPENDENCY", "StopFailure": "FAILED"}
 _WAITS = ("permission_prompt", "agent_needs_input", "elicitation_dialog")
 
 
@@ -46,38 +46,53 @@ def state_of(event: dict[str, Any]) -> str | None:
     return _STATE.get(name)
 
 
-def _last(store: EventStore, session: str) -> tuple[str | None, float]:
+def _last(store: EventStore, session: str) -> tuple[str | None, float, str | None]:
     with store._conn() as db:
         row = db.execute("SELECT payload, created_at FROM events WHERE job_id=? AND event_type=? ORDER BY id DESC LIMIT 1",
                          (f"session:{session}", EVENT_TYPE)).fetchone()
-    return (None, 0.0) if row is None else (json.loads(row["payload"]).get("activity_state"), row["created_at"])
+    if row is None:
+        return None, 0.0, None
+    beat = json.loads(row["payload"])
+    return beat.get("activity_state"), row["created_at"], beat.get("model")
+
+
+def _delete(store: EventStore, where: str, args: tuple) -> None:
+    with store._tx() as db:
+        db.execute(f"DELETE FROM transitions WHERE event_id IN (SELECT id FROM events WHERE {where})", args)
+        db.execute(f"DELETE FROM events WHERE {where}", args)
 
 
 def prune(store: EventStore, now: float) -> None:
-    with store._tx() as db:
-        old = "SELECT id FROM events WHERE event_type=? AND created_at<?"
-        db.execute(f"DELETE FROM transitions WHERE event_id IN ({old})", (EVENT_TYPE, now - KEEP_S))
-        db.execute("DELETE FROM events WHERE event_type=? AND created_at<?", (EVENT_TYPE, now - KEEP_S))
+    _delete(store, "event_type=? AND created_at<?", (EVENT_TYPE, now - KEEP_S))
 
 
 def record(event: dict[str, Any], db_path: Path, *, now: float | None = None) -> bool:
-    """Write the beat of one hook event. True when something was written."""
+    """Apply one hook event to the store. True when something changed."""
+    name = event.get("hook_event_name")
     state = state_of(event)
     raw = re.sub(r"[^A-Za-z0-9]", "", str(event.get("session_id") or ""))
-    if state is None or not raw:
+    if (state is None and name != "SessionEnd") or not raw:
         return False
     now = time.time() if now is None else now
     session = f"cc-{raw[:12]}"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     store = EventStore(db_path, busy_timeout_ms=BUSY_MS, clock=lambda: now)
-    if event.get("hook_event_name") == "SessionStart":
+    if name == "SessionEnd":            # a closed session is not an idle one: it leaves the store
+        _delete(store, "event_type=? AND job_id=?", (EVENT_TYPE, f"session:{session}"))
+        return True
+    if name == "SessionStart":
         prune(store, now)
-    last, at = _last(store, session)
+    last, at, known = _last(store, session)
+    subagent = bool(event.get("agent_id"))
+    # A subagent working on does not answer the question the person was asked.
+    if subagent and name == "PostToolUse" and last == "WAITING_DEPENDENCY":
+        return False
     if last == state and now - at < REPEAT_S:
         return False
-    model = event.get("model")
-    emit_heartbeat(store, session, state, now=datetime.fromtimestamp(now, UTC),
-                   model=model if isinstance(model, str) and _MODEL.match(model) else None)
+    model = None if subagent else event.get("model")          # a subagent's model is not the session's
+    if not (isinstance(model, str) and _MODEL.match(model)):
+        model = known
+    emit_heartbeat(store, session, state, now=datetime.fromtimestamp(now, UTC), model=model)
     return True
 
 

@@ -26,7 +26,7 @@ sinal. Sessões já abertas podem precisar ser reabertas para pegar a mudança.
 
 ## Por que não atrapalha
 
-Os hooks são `async` (o Claude Code não espera), o programa sempre sai com 0, não escreve nada na saída e desiste em
+Os hooks são `async` (o Claude Code não espera), menos `Interrupt` e `SessionEnd`, que levam uma fração de segundo. O programa sempre sai com 0, não escreve nada na saída e desiste em
 1 s se o arquivo estiver ocupado. Batimentos com mais de 48 h são apagados quando uma sessão começa.
 
 ## Limites
@@ -34,4 +34,8 @@ Os hooks são `async` (o Claude Code não espera), o programa sempre sai com 0, 
 - Os hooks `async` podem terminar fora de ordem; o estado se corrige no batimento seguinte.
 - Sessão encerrada à força fica no último estado até o leitor considerá-la velha.
 - Qualquer processo deste usuário que escreva no arquivo pode forjar uma sessão.
+- Depois que você autoriza uma ferramenta demorada, o estado continua "esperando você" até ela terminar.
+- `Interrupt` existe a partir do Claude Code 2.1.335; versões anteriores avisam que ignoraram o evento.
+- Sessão encerrada sai do arquivo na hora.
+- Precisa de Python 3.11 ou mais novo.
 - Só Claude Code.

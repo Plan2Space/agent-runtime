@@ -34,7 +34,8 @@ def test_only_id_state_and_model_are_written(tmp_path):
     assert "SECRET" not in text and "private" not in text
     got = latest_heartbeats(EventStore(db))["cc-0f3a9c1d7b2e"]
     assert got["activity_state"] == "RUNNING"
-    assert set(got) == {"schema", "session_id", "ts", "activity_state"}
+    assert got["model"] == "claude-sonnet-5-6"          # kept for the events that do not say it
+    assert set(got) == {"schema", "session_id", "ts", "activity_state", "model"}
 
 
 @pytest.mark.parametrize("given,state", [
@@ -44,6 +45,8 @@ def test_only_id_state_and_model_are_written(tmp_path):
     (event("StopFailure", error="rate_limit"), "RATE_LIMITED"),
     (event("StopFailure", error="server_error"), "FAILED"),
     (event("PreCompact"), None),
+    (event("Interrupt"), "IDLE"),
+    (event("PermissionRequest"), "WAITING_DEPENDENCY"),
 ])
 def test_states(given, state):
     assert hook.state_of(given) == state
@@ -57,6 +60,18 @@ def test_repeats_are_skipped_changes_never_and_old_beats_are_pruned(tmp_path):
     assert hook.record(event("PostToolUse"), db, now=NOW + 3)
     assert hook.record(event("SessionStart", session_id="other"), db, now=NOW + hook.KEEP_S + 10)
     assert len(beats(db)) == 1
+
+
+def test_subagents_neither_answer_a_question_nor_rename_the_model_and_an_end_removes_the_session(tmp_path):
+    db = tmp_path / "h.sqlite"
+    hook.record(event("SessionStart", model="main-model"), db, now=NOW)
+    hook.record(event("PermissionRequest"), db, now=NOW + 1)
+    assert not hook.record(event("PostToolUse", agent_id="a1", model="small-model"), db, now=NOW + 60)
+    assert hook.record(event("PostToolUse"), db, now=NOW + 61)
+    assert latest_heartbeats(EventStore(db))["cc-0f3a9c1d7b2e"]["model"] == "main-model"
+    hook.record(event("SessionStart", session_id="other"), db, now=NOW + 62)
+    assert hook.record(event("SessionEnd"), db, now=NOW + 63)
+    assert list(latest_heartbeats(EventStore(db))) == ["cc-other"]
 
 
 @pytest.mark.parametrize("payload", [b"", b"not json", b"[1]", b'{"hook_event_name":"Stop"}'])
@@ -85,7 +100,9 @@ def test_install_keeps_what_the_person_had_and_remove_takes_only_ours(tmp_path):
     on = json.loads(settings.read_text(encoding="utf-8"))
     assert json.loads(first.read_text(encoding="utf-8")) == mine
     assert len(on["hooks"]["Stop"]) == 2 and len(on["hooks"]["PostToolUse"]) == 1
-    assert all(h["async"] for g in on["hooks"]["PostToolUse"] for h in g["hooks"])
+    waited = {name for name in claude_sessions.EVENTS
+              if not any(h.get("async") for g in on["hooks"][name] for h in g["hooks"] if h["command"] != "mine")}
+    assert waited == set(claude_sessions.WAITED)
     assert claude_sessions.remove(tmp_path)
     assert json.loads(settings.read_text(encoding="utf-8")) == mine
     assert claude_sessions.remove(tmp_path) is None

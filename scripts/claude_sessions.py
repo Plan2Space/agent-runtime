@@ -17,7 +17,10 @@ import time
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "agent_runtime"
-EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd")
+EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "PermissionRequest", "Notification", "Stop", "StopFailure",
+          "Interrupt", "SessionEnd")
+# Claude Code waits for these two (a fraction of a second): it ignores async on the first, and could kill the second.
+WAITED = ("Interrupt", "SessionEnd")
 ENTRY = "run_hook.py"
 RUNNER = """import os, sys
 try:
@@ -61,6 +64,7 @@ def _load(settings: Path) -> dict:
 
 
 def _save(settings: Path, data: dict) -> Path | None:
+    settings = settings.resolve()          # a linked settings file stays a link
     backup = None
     if settings.exists():
         backup = settings.with_name(f"{settings.name}.bak-p2s-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**6:06d}")
@@ -73,6 +77,8 @@ def _save(settings: Path, data: dict) -> Path | None:
 
 
 def install(home: Path, python: str) -> Path | None:
+    if sys.version_info < (3, 11):  # noqa: UP036 - this script may be run by any Python
+        raise ValueError("the hook needs Python 3.11 or newer; run this with one")
     settings = home / ".claude" / "settings.json"
     data = _load(settings)
     target = hook_home(home)
@@ -81,9 +87,10 @@ def install(home: Path, python: str) -> Path | None:
     runner = target / ENTRY
     runner.write_text(RUNNER, encoding="utf-8")
     hooks = _without_ours(data.get("hooks", {}), runner)
-    handler = {"type": "command", "command": python, "args": [str(runner)], "async": True, "timeout": 10}
+    handler = {"type": "command", "command": python, "args": [str(runner)], "timeout": 10}
     for event in EVENTS:
-        hooks.setdefault(event, []).append({"hooks": [dict(handler)]})
+        waits = {"timeout": 5} if event in WAITED else {"async": True}
+        hooks.setdefault(event, []).append({"hooks": [{**handler, **waits}]})
     return _save(settings, {**data, "hooks": hooks})
 
 
