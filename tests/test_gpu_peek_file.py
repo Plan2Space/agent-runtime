@@ -205,3 +205,78 @@ def test_a_process_that_only_reads_loads_no_gpu_binding_and_no_telemetry_source(
                             "agent_runtime.gpu.procs", "agent_runtime.gpu.slot", "agent_runtime.gpu.telemetry"]
     assert seen["third_party"] == [] and seen["ctypes"] is False       # standard library only, and no native library loaded
     assert _snapshot(tmp_path) == before
+
+
+def _corrupt(db, sql):
+    con = sqlite3.connect(db)
+    con.execute(sql)
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize("sql,column", [
+    ("UPDATE gpu_lease SET expires_ns='amanha'", "gpu_lease.expires_ns"),
+    ("UPDATE gpu_lease SET granted_ns='ontem'", "gpu_lease.granted_ns"),
+    ("UPDATE gpu_lease SET vram_mib='muita'", "gpu_lease.vram_mib"),
+    ("UPDATE gpu_lease SET pid='eu'", "gpu_lease.pid"),
+    ("UPDATE gpu_waiters SET since_ns='cedo'", "gpu_waiters.since_ns"),
+    ("UPDATE gpu_oom SET until_ns='tarde'", "gpu_oom.until_ns"),
+    ("UPDATE gpu_oom SET count='muitos'", "gpu_oom.count"),
+])
+def test_peek_file_a_column_of_the_wrong_type_is_unavailable_naming_the_column(tmp_path, sql, column):
+    """#113: arithmetic on a text stamp used to leak TypeError to the read-only consumer (and text sorts above
+    integers in SQLite, so a corrupt until_ns even passes the WHERE). Never coerced, never the value in the reason."""
+    arb, _, clock, db = _world(tmp_path)
+    assert arb.request("holder", "llama", 8000.0, 111, peak_proven=True).granted
+    arb.set_profile(Profile.GAMING)
+    assert not arb.request("waiter", "render", 4000.0, 222, peak_proven=True).granted
+    assert arb.report_oom("bake") == 30.0
+    _corrupt(db, sql)
+    before = _snapshot(tmp_path)
+    snap = peek_file(db, clock)
+    assert snap["available"] is False and column in snap["reason"] and set(snap) == {"available", "reason"}
+    assert _snapshot(tmp_path) == before  # peek writes nothing, not even on the error path
+
+
+def test_peek_file_a_corrupt_hold_stamp_is_unavailable(tmp_path):
+    arb, _, clock, db = _world(tmp_path)
+    lease = arb.request("holder", "llama", 8000.0, 111, peak_proven=True).lease
+    assert arb.release(lease).released
+    _corrupt(db, "UPDATE gpu_hold SET since_ns='agora'")
+    snap = peek_file(db, clock)
+    assert snap["available"] is False and "gpu_hold.since_ns" in snap["reason"]
+
+
+def test_peek_file_a_path_that_is_not_text_is_unavailable_not_typeerror():
+    snap = peek_file(None, Clock())
+    assert snap["available"] is False and set(snap) == {"available", "reason"}
+
+
+def test_peek_file_sets_query_only_on_its_connection(tmp_path, monkeypatch):
+    """#113 item 2: removing PRAGMA query_only=ON must turn a test red."""
+    arb, _, clock, db = _world(tmp_path)
+    assert arb.request("holder", "llama", 8000.0, 111, peak_proven=True).granted
+    seen = []
+    real_connect = sqlite3.connect
+
+    class Proxy:
+        def __init__(self, con):
+            self._con = con
+
+        def execute(self, sql, *a):
+            seen.append(sql)
+            return self._con.execute(sql, *a)
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+        def __setattr__(self, name, value):
+            if name == "_con":
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._con, name, value)
+
+    import agent_runtime.gpu.arbiter as arbiter_mod
+    monkeypatch.setattr(arbiter_mod.sqlite3, "connect", lambda *a, **k: Proxy(real_connect(*a, **k)))
+    assert peek_file(db, clock)["available"] is True
+    assert "PRAGMA query_only=ON" in seen
