@@ -684,7 +684,12 @@ class LocalToolLoop:
             elif not target.is_file():
                 entry.update(path=self._rel(target), error="missing")
             else:
-                data = target.read_bytes()
+                try:
+                    data = target.read_bytes()
+                except OSError as exc:  # vanished or unreadable between the check and the read: recorded, never a crash
+                    entry.update(path=self._rel(target), error=f"unreadable:{exc.__class__.__name__}")
+                    out.append(entry)
+                    continue
                 entry.update(path=self._rel(target), sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
                 if a.get("sha256") != entry["sha256"]:
                     entry.update(sha256_mismatch=True, declared_sha256=a.get("sha256"))

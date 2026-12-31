@@ -903,3 +903,17 @@ def test_an_unreadable_manifest_is_an_error_not_a_confirmed_empty_list(arb, engi
     rec = lp.run_session("s1", [BUILD])
     turn = rec["turns"][0]
     assert turn["artifacts"] == [] and turn["artifacts_error"].startswith("manifest_unreadable:")
+
+
+def test_an_artifact_that_cannot_be_read_is_recorded_never_a_crash(arb, engine_root, tmp_path, monkeypatch):
+    """Review rodada 3: read_bytes failing (vanished/unreadable after is_file) records unreadable:<class> on the
+    entry; the turn and the session record survive a successful engine run."""
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]))
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes",
+                        lambda self: (_ for _ in ()).throw(PermissionError("no")) if self.name == "room.skp"
+                        else real(self))
+    rec = lp.run_session("s1", [BUILD])
+    turn = rec["turns"][0]
+    assert turn["artifacts"] == [{"role": "skp", "path": "runs/s1-t1-build/room.skp",
+                                  "error": "unreadable:PermissionError"}]
