@@ -25,7 +25,9 @@ arbiter (``report_oom``: cool-off and revocation of the proof) and ends the sess
 Every failure is a ``LocalOnlyError`` with a code; a session that fails stops and is recorded. Nothing retries
 the model, switches model or provider, or calls anything but the loopback endpoint and the engine CLI. The record
 (``p2s.local_tool_loop.v1``) carries the model digest, ``num_ctx``, the tools' sha256, the fixture, each lease and
-each unload. Visual verdicts are never made here (``PENDING_HUMAN``).
+each unload, and per turn the run's ``artifacts`` as its manifest lists them, each checked against the real file
+inside the engine's ``runs/`` (a divergence is recorded, never corrected in silence). Visual verdicts are never
+made here (``PENDING_HUMAN``).
 
 Declared limits: a timed-out engine subprocess is killed, but a SketchUp it started is not (the engine closes its
 own PID; this module never ends a process it did not start). The lease sizes are what the caller declares in
@@ -649,6 +651,53 @@ class LocalToolLoop:
             path = Path(run_dir) / MANIFEST[kind]
         return verification(path, kind)
 
+    def _artifacts(self, res: dict, kind: str) -> tuple[list[dict], str | None]:
+        """What this run wrote, from its manifest inside ``runs/`` (#129): ``[{role, path, sha256, bytes}]`` with
+        ``path`` relative to the engine root and sha/bytes MEASURED on the real file. A manifest path is never
+        followed outside ``runs/``; an escaping or missing artifact is recorded with ``error``, not read. A
+        declared sha/bytes that differ from the file add ``sha256_mismatch``/``bytes_mismatch`` plus the declared
+        values -- recorded, never corrected in silence. An unreadable manifest is ``([], <error>)``: absent is
+        not a confirmed empty list."""
+        run_dir = res.get("run_dir")
+        if not isinstance(run_dir, str) or not _inside(Path(run_dir), self.root / "runs"):
+            return [], "run_dir_outside_runs"
+        try:
+            manifest = json.loads((Path(run_dir) / MANIFEST[kind]).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return [], f"manifest_unreadable:{exc.__class__.__name__}"
+        if not isinstance(manifest, dict):
+            return [], "manifest_not_object"
+        listed = manifest.get("artifacts")
+        if listed is None:
+            return [], None
+        if not isinstance(listed, list):
+            return [], "artifacts_not_list"
+        out: list[dict] = []
+        for a in listed:
+            if not isinstance(a, dict) or not isinstance(a.get("role"), str) or not isinstance(a.get("path"), str):
+                out.append({"role": a.get("role") if isinstance(a, dict) else None, "error": "artifact_malformed"})
+                continue
+            entry: dict[str, Any] = {"role": a["role"]}
+            target = (Path(run_dir) / a["path"]).resolve()
+            if not _inside(target, self.root / "runs"):
+                entry.update(path=a["path"], error="outside_runs")
+            elif not target.is_file():
+                entry.update(path=self._rel(target), error="missing")
+            else:
+                data = target.read_bytes()
+                entry.update(path=self._rel(target), sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+                if a.get("sha256") != entry["sha256"]:
+                    entry.update(sha256_mismatch=True, declared_sha256=a.get("sha256"))
+                if a.get("bytes") != entry["bytes"]:
+                    entry.update(bytes_mismatch=True, declared_bytes=a.get("bytes"))
+            out.append(entry)
+        return out, None
+
+    def _record_artifacts(self, turn: dict, res: dict, kind: str) -> None:
+        turn["artifacts"], error = self._artifacts(res, kind)
+        if error is not None:
+            turn["artifacts_error"] = error
+
     def _check_result(self, kind: str, res: dict) -> None:
         if res.get("status") != "OK" or res.get("verdict") != "PASS":
             err = res.get("error") or {}
@@ -736,6 +785,7 @@ class LocalToolLoop:
                     res = self._engine("build", run_id, lambda: self.engine.build(plan.fixture_path, out_dir, run_id))
                 turn["engine"] = res
                 turn["verification"] = self._verification(res, "build")
+                self._record_artifacts(turn, res, "build")
                 self._check_result("build", res)
                 self.arbiter.clear_oom("sketchup")
                 self._check_versions("build", res)
@@ -758,6 +808,7 @@ class LocalToolLoop:
                                       "model_digest": rec["model"]["digest"]}))
                 turn["engine"] = res
                 turn["verification"] = self._verification(res, "render")
+                self._record_artifacts(turn, res, "render")
                 self._check_result("render", res)
                 self.arbiter.clear_oom("vray")
                 self._check_versions("render", res)

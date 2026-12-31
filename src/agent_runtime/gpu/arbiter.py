@@ -231,7 +231,9 @@ def peek_file(db_path: str | Path, clock_ns: Callable[[], int] = time.monotonic_
     It opens the file with ``mode=ro``: no write lock, no ``_enter`` housekeeping, no telemetry read, no policy change. It can
     never admit, refuse, release or expire anything, so it cannot compete with a job for the GPU. It creates nothing: a
     missing file, or a missing folder, stays missing. Anything unreadable, a path that cannot name a file included, is
-    ``available: False`` with the reason (never an empty queue by omission).
+    ``available: False`` with the reason (never an empty queue by omission). A column holding the wrong type
+    (text where a stamp/count belongs, a non-finite number) is likewise ``available: False`` naming the column,
+    never coerced and never a ``TypeError`` leaking to a read-only consumer (#113).
     The lease carries its expiry: ``expires_in_s`` is the time left on the arbiter clock (the number ``status()`` gives)
     and goes NEGATIVE once the lease is past its time (how long ago it expired); ``expired`` is the arbiter's own test
     (``now >= expires_ns``, the one ``validate`` and ``request`` use), so a dashboard never re-derives the boundary. An
@@ -240,31 +242,52 @@ def peek_file(db_path: str | Path, clock_ns: Callable[[], int] = time.monotonic_
     The "creates no file" guarantee assumes the rollback-journal mode this arbiter uses (it never sets WAL)."""
     try:
         con = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-    except (sqlite3.Error, OSError, ValueError) as exc:      # OSError, ValueError: the path cannot name a file (a NUL in it)
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:  # TypeError: the path is not text/PathLike
         return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
     try:
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA query_only=ON")
         now = clock_ns()
 
-        def age(stamp_ns):
-            return None if stamp_ns is None or stamp_ns > now else (now - stamp_ns) / NS_PER_S
+        def col(row, table, name, kinds):
+            v = row[name]
+            if isinstance(v, bool) or not isinstance(v, kinds) or (isinstance(v, float) and not math.isfinite(v)):
+                raise ValueError(f"{table}.{name} is {type(v).__name__}, not {'/'.join(k.__name__ for k in kinds)}")
+            return v
+
+        def age(row, table, name):
+            stamp = col(row, table, name, (int,))
+            return None if stamp > now else (now - stamp) / NS_PER_S
 
         gpu = con.execute("SELECT value FROM gpu_state WHERE key='gpu_uuid'").fetchone()
         lease = con.execute("SELECT * FROM gpu_lease LIMIT 1").fetchone()
         hold = con.execute("SELECT * FROM gpu_hold LIMIT 1").fetchone()
-        waiters = [{"owner": r["owner"], "workload": r["workload"], "reason": r["reason"], "queued_s": age(r["since_ns"])}
+        waiters = [{"owner": col(r, "gpu_waiters", "owner", (str,)),
+                    "workload": col(r, "gpu_waiters", "workload", (str,)),
+                    "reason": col(r, "gpu_waiters", "reason", (str,)),
+                    "queued_s": age(r, "gpu_waiters", "since_ns")}
                    for r in con.execute("SELECT owner,workload,reason,since_ns FROM gpu_waiters ORDER BY since_ns")]
-        oom = [{"workload": r["workload"], "count": r["count"], "cool_off_s": max(0.0, (r["until_ns"] - now) / NS_PER_S)}
+        oom = [{"workload": col(r, "gpu_oom", "workload", (str,)),
+                "count": col(r, "gpu_oom", "count", (int,)),
+                "cool_off_s": max(0.0, (col(r, "gpu_oom", "until_ns", (int,)) - now) / NS_PER_S)}
                for r in con.execute("SELECT workload,count,until_ns FROM gpu_oom WHERE until_ns>?", (now,))]
-        return {"available": True, "gpu_uuid": gpu["value"] if gpu else None,
-                "lease": None if lease is None else {"owner": lease["owner"], "workload": lease["workload"], "vram_mib": lease["vram_mib"],
-                                                    "pid": lease["pid"], "token": lease["token"], "held_s": age(lease["granted_ns"]),
-                                                    "expires_in_s": (lease["expires_ns"] - now) / NS_PER_S,
-                                                    "expired": now >= lease["expires_ns"]},
-                "hold": None if hold is None else {"owner": hold["owner"], "why": hold["why"], "held_s": age(hold["since_ns"])},
+        return {"available": True,
+                "gpu_uuid": None if gpu is None else col(gpu, "gpu_state", "value", (str,)),
+                "lease": None if lease is None else {
+                    "owner": col(lease, "gpu_lease", "owner", (str,)),
+                    "workload": col(lease, "gpu_lease", "workload", (str,)),
+                    "vram_mib": col(lease, "gpu_lease", "vram_mib", (int, float)),
+                    "pid": col(lease, "gpu_lease", "pid", (int,)),
+                    "token": col(lease, "gpu_lease", "token", (int,)),
+                    "held_s": age(lease, "gpu_lease", "granted_ns"),
+                    "expires_in_s": (col(lease, "gpu_lease", "expires_ns", (int,)) - now) / NS_PER_S,
+                    "expired": now >= col(lease, "gpu_lease", "expires_ns", (int,))},
+                "hold": None if hold is None else {
+                    "owner": col(hold, "gpu_hold", "owner", (str,)),
+                    "why": col(hold, "gpu_hold", "why", (str,)),
+                    "held_s": age(hold, "gpu_hold", "since_ns")},
                 "waiters": waiters, "oom_cool_off": oom}
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError) as exc:  # ValueError: a column of the wrong type (col above, #113)
         return {"available": False, "reason": f"{exc.__class__.__name__}: {exc}"}
     finally:
         con.close()

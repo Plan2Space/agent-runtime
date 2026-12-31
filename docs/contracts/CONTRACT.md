@@ -152,7 +152,10 @@ clock_ns=time.monotonic_ns)` devolve o mesmo resultado, campo a campo, e é a ú
 é `peek_file` no arquivo e no relógio do próprio árbitro. Existe porque construir um `GpuArbiter` ESCREVE (cria a pasta e o schema),
 e um consumidor somente leitura, como a Agent Bar, não pode fazer isso. Não pede `TelemetrySource`, não lê a GPU e não cria nada:
 arquivo ausente, ou pasta ausente, é `available: false` com o motivo, e os dois continuam ausentes. Caminho que não nomeia arquivo
-(um NUL no texto) também é `available: false` com o motivo. `clock_ns` tem de ser o relógio com que o árbitro grava
+(um NUL no texto, ou um caminho que não é texto/PathLike) também é `available: false` com o motivo. Coluna com o
+tipo errado (texto onde vai carimbo/contagem, número não finito) idem: `available: false` nomeando a coluna
+(`gpu_lease.expires_ns is str, not int`), nunca coerção silenciosa nem `TypeError` para o consumidor somente
+leitura (#113). A conexão do peek roda com `PRAGMA query_only=ON`, protegido por teste. `clock_ns` tem de ser o relógio com que o árbitro grava
 (`time.monotonic_ns`, o padrão dos dois): com outro relógio as idades não significam nada. Importar `agent_runtime.gpu.arbiter`
 carrega, além da biblioteca padrão, só o pacote `agent_runtime.gpu` com `arbiter`, `policy`, `procs`, `slot` e `telemetry`: nem
 `nvml`, nem `ctypes`, nem o EventStore.

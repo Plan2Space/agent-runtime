@@ -854,3 +854,52 @@ def test_a_render_turn_is_counted_from_its_run_folder(arb, engine_root, tmp_path
     assert rec["status"] == "COMPLETED", rec["error"]
     assert rec["turns"][1]["verification"] == [
         {"report": "render_report.json", "verdict": "PASS", "n": 11, "m": 11, "warnings": 0}]
+
+
+# ------------------------------------------------------------------------------------------------------- #129-A
+def test_each_turn_records_its_artifacts_measured_on_the_real_file(arb, engine_root, tmp_path):
+    """#129-A: the manifest's declared sha (the fake's "x") is never trusted; the turn carries the file's own
+    sha/bytes, relative to the engine root, and the divergence is named, not corrected in silence."""
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]))
+    turn = lp.run_session("s1", [BUILD])["turns"][0]
+    assert turn["artifacts"] == [{"role": "skp", "path": "runs/s1-t1-build/room.skp",
+                                  "sha256": hashlib.sha256(b"skp").hexdigest(), "bytes": 3,
+                                  "sha256_mismatch": True, "declared_sha256": "x"}]
+    assert "artifacts_error" not in turn
+
+
+def test_an_artifact_path_escaping_runs_is_recorded_never_followed(arb, engine_root, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("fora", encoding="utf-8")
+
+    class Escaping(FakeEngine):
+        def build(self, fixture, out_dir, run_id):
+            res = super().build(fixture, out_dir, run_id)
+            manifest = Path(res["manifest_path"])
+            body = json.loads(manifest.read_text(encoding="utf-8"))
+            body["artifacts"] = [{"role": "skp", "path": "room.skp",
+                                  "sha256": hashlib.sha256(b"skp").hexdigest(), "bytes": 3},
+                                 {"role": "leak", "path": str(secret), "sha256": "y", "bytes": 4},
+                                 {"role": "gone", "path": "nope.png", "sha256": "z", "bytes": 1}]
+            manifest.write_text(json.dumps(body), encoding="utf-8")
+            return res
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]),
+                 engine=Escaping(engine_root))
+    turn = lp.run_session("s1", [BUILD])["turns"][0]
+    assert turn["artifacts"][0] == {"role": "skp", "path": "runs/s1-t1-build/room.skp",
+                                    "sha256": hashlib.sha256(b"skp").hexdigest(), "bytes": 3}
+    assert turn["artifacts"][1]["error"] == "outside_runs" and "sha256" not in turn["artifacts"][1]
+    assert turn["artifacts"][2]["error"] == "missing"
+
+
+def test_an_unreadable_manifest_is_an_error_not_a_confirmed_empty_list(arb, engine_root, tmp_path):
+    class Broken(FakeEngine):
+        def build(self, fixture, out_dir, run_id):
+            res = super().build(fixture, out_dir, run_id)
+            Path(res["manifest_path"]).write_text("{quebrado", encoding="utf-8")
+            return res
+    lp, _ = loop(arb, engine_root, tmp_path, FakeOllama([call("build_room", fixture_path=FIXTURE)]),
+                 engine=Broken(engine_root))
+    rec = lp.run_session("s1", [BUILD])
+    turn = rec["turns"][0]
+    assert turn["artifacts"] == [] and turn["artifacts_error"].startswith("manifest_unreadable:")
